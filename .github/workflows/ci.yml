@@ -1,0 +1,41 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build Solution (Release, zero warnings)
+        run: dotnet build PhantomWin.sln -c Release -warnaserror
+
+      - name: Architecture Fitness Tests
+        run: dotnet test tests/PhantomWin.Tests.Unit/PhantomWin.Tests.Unit.csproj -c Release --no-build --filter "FullyQualifiedName~ArchitectureTests" --verbosity normal
+
+      - name: Unit Tests
+        run: dotnet test tests/PhantomWin.Tests.Unit/PhantomWin.Tests.Unit.csproj -c Release --no-build --verbosity minimal
+
+      - name: Win32Msg Adapter & Security Tests
+        run: dotnet test tests/PhantomWin.Tests.Win32Msg/PhantomWin.Tests.Win32Msg.csproj -c Release --no-build --verbosity minimal
+
+      - name: Capture Non-Desktop Tests
+        run: dotnet test tests/PhantomWin.Tests.Capture/PhantomWin.Tests.Capture.csproj -c Release --no-build --filter "Category!=RequiresDefaultDesktop" --verbosity minimal
+
+      - name: Chromium Non-Foreground Tests
+        run: dotnet test tests/PhantomWin.Tests.Chromium/PhantomWin.Tests.Chromium.csproj -c Release --no-build --filter "Category!=MayAffectForeground" --verbosity minimal

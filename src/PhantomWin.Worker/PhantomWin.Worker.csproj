@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>..\app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PhantomWin.Contracts\PhantomWin.Contracts.csproj" />
+    <ProjectReference Include="..\PhantomWin.Core\PhantomWin.Core.csproj" />
+    <ProjectReference Include="..\PhantomWin.Uia\PhantomWin.Uia.csproj" />
+    <ProjectReference Include="..\PhantomWin.Capture\PhantomWin.Capture.csproj" />
+    <ProjectReference Include="..\PhantomWin.Ocr\PhantomWin.Ocr.csproj" />
+    <ProjectReference Include="..\PhantomWin.Adapters.Win32Msg\PhantomWin.Adapters.Win32Msg.csproj" />
+    <ProjectReference Include="..\PhantomWin.Adapters.Chromium\PhantomWin.Adapters.Chromium.csproj" />
+  </ItemGroup>
+</Project>

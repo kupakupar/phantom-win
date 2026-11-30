@@ -1,0 +1,15 @@
+# 托管侧禁用 API 清单（由 Microsoft.CodeAnalysis.BannedApiAnalyzers 强制校验，tests/Fixtures 豁免）
+T:System.Windows.Forms.SendKeys;禁止调用 SendKeys（破坏后台零侵入约束）
+T:System.Windows.Forms.Clipboard;禁止访问剪贴板
+T:System.Windows.Clipboard;禁止访问剪贴板
+P:System.Windows.Forms.Cursor.Position;禁止读写全局鼠标光标坐标
+M:System.Windows.Forms.Cursor.Show;禁止操作全局光标
+M:System.Windows.Forms.Cursor.Hide;禁止操作全局光标
+T:System.Windows.Automation.AutomationElement;禁止使用托管 UIA，统一使用 CsWin32 原生 CUIAutomation8 COM 接口
+T:System.Windows.Automation.Condition;禁止使用托管 UIA
+T:System.Windows.Automation.TreeWalker;禁止使用托管 UIA
+T:System.Windows.Automation.CacheRequest;禁止使用托管 UIA
+M:System.Windows.Window.Activate;禁止激活窗口抢前台
+M:System.Windows.Forms.Form.Activate;禁止激活窗体抢前台
+# 注：Win32 禁用 API（SetForegroundWindow / SetFocus / SendInput / SetCursorPos / AttachThreadInput / OpenClipboard 等）
+# 由 tests/PhantomWin.Tests.Unit/NativeMethodsAllowlistTests.cs 扫描各工程 NativeMethods.txt 强制阻断。

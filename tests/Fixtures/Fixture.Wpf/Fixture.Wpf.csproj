@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <IsFixtureProject>true</IsFixtureProject>
+    <UseWPF>true</UseWPF>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <StartupObject>Fixture.Wpf.Program</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\FixtureOptions.cs" Link="Shared\FixtureOptions.cs" />
+    <Compile Include="..\Shared\FixtureRuntime.cs" Link="Shared\FixtureRuntime.cs" />
+    <Compile Include="..\Shared\FixtureBehaviorRunner.cs" Link="Shared\FixtureBehaviorRunner.cs" />
+    <Compile Include="..\Shared\Win32SharedInterop.cs" Link="Shared\Win32SharedInterop.cs" />
+  </ItemGroup>
+</Project>

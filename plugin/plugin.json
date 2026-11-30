@@ -1,0 +1,15 @@
+{
+  "name": "phantom-win",
+  "displayName": "PhantomWin",
+  "version": "1.0.0",
+  "description": "Fast, zero-focus-steal background Windows automation plugin for Antigravity.",
+  "author": "PhantomWin",
+  "homepage": "https://github.com/kupakupar/phantom-win",
+  "repository": "https://github.com/kupakupar/phantom-win",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "列出当前桌面可见窗口并检查框架与权限摘要",
+    "在后台零侵入观测目标窗口并定位指定按钮",
+    "用 run_flow 单次编排应用启动与多步桌面自动化操作"
+  ]
+}

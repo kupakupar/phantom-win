@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "phantom-win": {
+      "command": "${PHANTOMWIN_HOST_EXE}",
+      "args": []
+    }
+  }
+}

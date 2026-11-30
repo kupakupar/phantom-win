@@ -1,0 +1,190 @@
+{
+  "EvaluatedUtc": "2026-11-26T15:58:02.3634325+00:00",
+  "OverallDecision": "不做",
+  "ShouldCloseIssue": true,
+  "DecisionRule": "六项全过记为「做」，任一不过或权限/许可受阻则客观记为「不做」并关闭议题",
+  "ExecutiveSummary": "未满足六项全过条件（未通过/受阻项：#1(Blocked)；#2(Blocked)；#3(Fail)；#4(Conditional)；#5(Fail)；#6(Conditional)），按 §3.8 铁律裁决为「不做」并关闭 Tier 4 议题。",
+  "ProbeSnapshot": {
+    "CapturedUtc": "2026-11-26T15:58:02.2126912+00:00",
+    "OsAndRdp": {
+      "OsProductName": "Windows 10 Pro",
+      "EditionId": "Professional",
+      "DisplayVersion": "24H2",
+      "CurrentBuild": "26100",
+      "UpdateBuildRevision": 8246,
+      "FullBuildString": "26100.8246",
+      "WtsIsChildSessionsEnabledCallOk": true,
+      "ChildSessionsEnabled": false,
+      "WtsIsChildSessionsEnabledLastError": 0,
+      "WtsGetChildSessionIdCallOk": false,
+      "ChildSessionId": null,
+      "WtsGetChildSessionIdLastError": 1168,
+      "ActiveConsoleSessionId": 1,
+      "CurrentProcessSessionId": 1,
+      "RegistryChildSessionsEnabled": null,
+      "RegistryDenyTsConnections": 1,
+      "RegistrySingleSessionPerUser": 1,
+      "RegistryAllowRemoteRpc": 0,
+      "RdpTcpSecurityLayer": 2,
+      "RdpTcpUserAuthenticationNla": 1,
+      "HkcuSuppressWhenMinimized": null,
+      "HklmSuppressWhenMinimized": null,
+      "MstscaxDllPresent": true,
+      "MstscaxVersion": "10.0.26100.8457 (WinBuild.160101.0800)",
+      "TermsrvDllPresent": true,
+      "TermsrvVersion": "10.0.26100.9949 (WinBuild.160101.0800)",
+      "MsRdpClientComRegistered": true,
+      "TermService": {
+        "ServiceName": "TermService",
+        "CurrentState": "Stopped",
+        "StartType": "Manual",
+        "CanQueryStatus": true,
+        "CanOpenForStart": false,
+        "OpenForStartWin32Error": 5
+      },
+      "UmRdpService": {
+        "ServiceName": "UmRdpService",
+        "CurrentState": "Stopped",
+        "StartType": "Manual",
+        "CanQueryStatus": true,
+        "CanOpenForStart": false,
+        "OpenForStartWin32Error": 5
+      },
+      "SessionEnvService": {
+        "ServiceName": "SessionEnv",
+        "CurrentState": "Stopped",
+        "StartType": "Manual",
+        "CanQueryStatus": true,
+        "CanOpenForStart": false,
+        "OpenForStartWin32Error": 5
+      },
+      "Sessions": [
+        {
+          "SessionId": 0,
+          "StationName": "Services",
+          "State": "WTSDisconnected",
+          "UserName": null,
+          "DomainName": null
+        },
+        {
+          "SessionId": 1,
+          "StationName": "Console",
+          "State": "WTSActive",
+          "UserName": "WORKSTATION",
+          "DomainName": "WORKSTATION"
+        }
+      ]
+    },
+    "PermissionAndCredential": {
+      "AccountName": "WORKSTATION\\user",
+      "ElevationType": "TokenElevationTypeLimited",
+      "IsElevated": false,
+      "IntegrityLevel": "Medium",
+      "AdministratorsGroupPresent": true,
+      "AdministratorsGroupDenyOnly": true,
+      "TerminalServerRegistryWriteProbe": {
+        "KeyPath": "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
+        "Exists": true,
+        "CanOpenWritable": false,
+        "ErrorMessage": "SecurityException: Requested registry access is not allowed."
+      },
+      "LocalUserPasswordRequired": false,
+      "LocalUserFlags": 66081,
+      "PasswordAgeSeconds": 18781183,
+      "LogonAuthenticationPackage": "CloudAP",
+      "LogonType": 2,
+      "LimitBlankPasswordUse": 1,
+      "DevicePasswordLessBuildVersion": 2,
+      "WindowsHelloNgcProviderKeyPresent": true
+    },
+    "LicenseEvidence": {
+      "RetailDefaultProfessionalRtfExists": true,
+      "RetailDefaultProfessionalZhRtfExists": true,
+      "VolumeProfessionalRtfExists": true,
+      "VolumeProfessionalZhRtfExists": true,
+      "ContainsOnePersonAtATimeClause": true,
+      "ContainsNoWorkaroundTechnicalRestrictionsClause": true,
+      "ContainsNoSimultaneousMultiUserNetworkClause": true,
+      "ContainsMultiplexingClause": true,
+      "ContainsRemoteAccessClause": true
+    }
+  },
+  "Criteria": [
+    {
+      "QuestionNumber": 1,
+      "Title": "本机 26100.x 上 WTSEnableChildSessions / WTSIsChildSessionsEnabled 状态及当前权限能否启用",
+      "Verdict": "Blocked",
+      "Passed": false,
+      "ConclusionSummary": "本机当前未启用子会话（WTSIsChildSessionsEnabled=False），且常规宿主（Medium-IL 非提权）无权启用 WTSEnableChildSessions、无权写入 Terminal Server 注册表键，亦无权启动 TermService。",
+      "Evidence": [
+        "OS Build: Windows 10 Pro 24H2 (26100.8246), Edition=Professional",
+        "WTSIsChildSessionsEnabled: callOk=True, enabled=False, lastErr=0",
+        "WTSGetChildSessionId: callOk=False, sessionId=none, lastErr=1168",
+        "Registry ChildSessionsEnabled=<absent>, fDenyTSConnections=1",
+        "TermService: state=Stopped, startType=Manual, canStart=False (err=5)",
+        "Token: account=WORKSTATION\\user, integrity=Medium, elevationType=TokenElevationTypeLimited, isElevated=False, adminDenyOnly=True",
+        "RegistryWriteProbe(HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server): canWrite=False, err=SecurityException: Requested registry access is not allowed."
+      ]
+    },
+    {
+      "QuestionNumber": 2,
+      "Title": "当前本机账号凭据（无密码/PIN/Windows Hello/密码场景）能否实际建立回环子会话",
+      "Verdict": "Blocked",
+      "Passed": false,
+      "ConclusionSummary": "受前置权限/服务闭锁及无密码 CloudAP/Windows Hello PIN 凭据门槛双重阻断（Wave 1 未触发实机回环连接）；即便管理员启开系统开关，当前无密码 MSA+PIN 环境仍存在非首次 PIN 失效与 CredSSP/NLA 弹窗门槛。",
+      "Evidence": [
+        "User: WORKSTATION\\user, PasswordRequired=False, AuthPackage=CloudAP, LogonType=2",
+        "DevicePasswordLessBuildVersion=2, WindowsHelloNgcProviderKey=True",
+        "LimitBlankPasswordUse=1, RDP-Tcp SecurityLayer=2, UserAuthentication(NLA)=1",
+        "MSTSCAX COM registered=True, version=10.0.26100.8457 (WinBuild.160101.0800)",
+        "Microsoft Learn (Power Automate PiP / Child Sessions): PIN 认证仅首次有效，无密码/非传统口令或策略限制会触发凭据弹窗且依赖本地管理员启用、Allow log on locally 及 Access this computer from the network。"
+      ]
+    },
+    {
+      "QuestionNumber": 3,
+      "Title": "RDP 客户端最小化或断连后，子会话内窗口是否继续渲染并接受输入",
+      "Verdict": "Fail",
+      "Passed": false,
+      "ConclusionSummary": "不满足。本机未配置 RemoteDesktop_SuppressWhenMinimized（最小化默认即挂起图形渲染），且 RDP 客户端断连后子会话失去显示输出端，DWM 合成/帧渲染停止（SuppressWhenMinimized 对断连无效）。",
+      "Evidence": [
+        "HKCU RemoteDesktop_SuppressWhenMinimized=<absent>",
+        "HKLM RemoteDesktop_SuppressWhenMinimized=<absent>",
+        "RDP 协议与微软文档规范：ActiveX 客户端窗口最小化时默认发送渲染抑制通知导致远程会话进入 GUI-less 挂起态；即使设置 SuppressWhenMinimized=2 也仅作用于已连接下的最小化窗口，对断连（Disconnect）完全无效。"
+      ]
+    },
+    {
+      "QuestionNumber": 4,
+      "Title": "父子会话能否共存且互不抢占父会话前台焦点",
+      "Verdict": "Conditional",
+      "Passed": false,
+      "ConclusionSummary": "仅在严格受限条件下部分成立（Wave 1 未实测）：子会话内焦点隔离于子 WinSta0，但系统严格限制全局最多 1 个并发子会话，且必须由父会话内嵌 ActiveX 容器窗口维系（若隐藏/最小化又撞第 3 项渲染冻结，且剪贴板默认父子共享）。",
+      "Evidence": [
+        "当前会话数：2（仅 Session 0 Services 与 Session 1 Console）",
+        "Microsoft Child Sessions 架构限制：同一系统任意时刻仅允许 1 个活跃连接的子会话；剪贴板默认在主会话与子会话间共享（fDisableClip=0）。"
+      ]
+    },
+    {
+      "QuestionNumber": 5,
+      "Title": "目标应用是否必须在子会话内单独重启实例",
+      "Verdict": "Fail",
+      "Passed": false,
+      "ConclusionSummary": "是（必须单独重启实例）。Windows 进程 SessionId 与 WinSta0 桌面绑定在创建时固化，无法跨会话迁移用户父会话中已打开的窗口；且 Office、单实例 Electron/IM/浏览器等应用无法或冲突运行第二实例。",
+      "Evidence": [
+        "当前探针进程绑定在固定会话 SessionId=1，Windows NT 内核不支持运行时跨 SessionId 迁移进程或 HWND。",
+        "Microsoft Power Automate PiP（Child Session 模式）官方文档明确记录：Office 等单实例应用不能同时在主会话与子会话中打开，且开机自启程序会在子会话中重复启动。"
+      ]
+    },
+    {
+      "QuestionNumber": 6,
+      "Title": "Windows 11 Pro 单机许可条款对该用法的合规性结论",
+      "Verdict": "Conditional",
+      "Passed": false,
+      "ConclusionSummary": "仅限同一物理用户在本地单人交互下通过原生 API 启动最多 1 个辅助子会话时原则上兼容；但对任何多用户并发、多代理/远程复用、无人值守后台服务化或修改 termsrv.dll 绕过限制的行为均明确违规。",
+      "Evidence": [
+        "本地许可文件实证：en-US _Default Pro=True, zh-CN _Default Pro=True, en-US Volume Pro=True",
+        "条款核验标记：OnePersonAtATime=True, NoWorkaroundTechRestrictions=True, NoSimultaneousMultiUserNet=True, Multiplexing=True, RemoteAccess=True",
+        "Windows 11 Pro §2.a 规定「一次供一人使用（for use by one person at a time）」；§2.c(iv)-(v) 严禁绕过技术限制或向多用户提供网络并发；§2.d(ii) 禁止多路复用/池化减免许可；微软 Product Terms 要求多用户并发桌面使用 Windows Server + RDS CALs 或 Azure Virtual Desktop。"
+      ]
+    }
+  ]
+}

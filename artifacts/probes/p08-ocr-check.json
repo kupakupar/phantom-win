@@ -1,0 +1,12 @@
+{
+  "engineCreated": true,
+  "isZhHansSupported": true,
+  "maxImageDimension": 10000,
+  "frameSource": "wgc",
+  "imageWidth": 786,
+  "imageHeight": 593,
+  "recognizedText": "WgcTarget-Canvas-occluded \u786E \u5B9A \u63D0 \u4EA4 \u540E \u53F0 \u6D4B \u8BD5 PhantomWin 26100 \u53D6 \u6D88 \u8BBE \u7F6E \u4E2D \u6587 \u8BC6 \u522B \u9A8C \u8BC1 count:0",
+  "containsExpectedChinese": true,
+  "containsExpectedAscii": true,
+  "durationMs": 66.5007
+}

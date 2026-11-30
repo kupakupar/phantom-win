@@ -1,0 +1,19 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.Cache
+artifacts/tmp/
+TestResults/
+publish/
+dist/
+
+# Local development review prompts and scratch logs
+docs/m*-review*
+docs/m*-claude-*
+docs/m*-codex-*
+docs/v4.1-*
+docs/codex-*
+docs/claude-*
+docs/phantomwin-plan-v1.md

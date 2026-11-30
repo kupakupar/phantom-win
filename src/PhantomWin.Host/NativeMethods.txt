@@ -1,0 +1,7 @@
+CreateJobObjectW
+SetInformationJobObject
+AssignProcessToJobObject
+CloseHandle
+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+JOB_OBJECT_LIMIT
+JOBOBJECTINFOCLASS
