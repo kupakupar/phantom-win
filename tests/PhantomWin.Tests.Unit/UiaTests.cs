@@ -841,7 +841,7 @@ public sealed partial class UiaTests
             if (win.Hwnd == targetA.Hwnd && Interlocked.Exchange(ref bgHooked, 1) == 0)
             {
                 bgEntered.TrySetResult();
-                bgRelease.Wait(450);
+                bgRelease.Wait(TimeSpan.FromSeconds(15));
                 return;
             }
 
@@ -857,8 +857,9 @@ public sealed partial class UiaTests
             await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             // 并发同窗 B 发起 Observe + WaitFor + Execute，原子路由必须全部保持在同一逃生线程，禁止同窗并发分裂
+            // 等待条件取 BtnSubmit 点击不会修改的不变文本 "action:ready"，避免并发执行顺序导致 "count:0" 已被改写为 "count:1"
             Task<ElementSnapshotSummary> obsTask = engine.ObserveTreeAsync(targetB, null, null, 150, 12, CancellationToken.None);
-            Task<WaitForResult> waitTask = engine.WaitForAsync(targetB, WaitConditionKind.TextContains, null, "count:0", 800, CancellationToken.None);
+            Task<WaitForResult> waitTask = engine.WaitForAsync(targetB, WaitConditionKind.TextContains, null, "action:ready", 3000, CancellationToken.None);
             Task<OperationResult> actTask = engine.ExecuteAsync("op-p11-invoke-b", winRefB, targetB, 1, btnB.Ref, ActionKind.Invoke, null, null, null, null, CancellationToken.None);
 
             await Task.WhenAll(obsTask, waitTask, actTask);
@@ -901,11 +902,13 @@ public sealed partial class UiaTests
             if (win.Hwnd == targetA.Hwnd && Interlocked.Exchange(ref primaryHooked, 1) == 0)
             {
                 primaryEntered.TrySetResult();
-                primaryHold.Wait(1500);
+                primaryHold.Wait(TimeSpan.FromSeconds(15));
             }
         };
 
-        Task primaryFirst = engine.ObserveTreeAsync(targetA, null, null, 150, 12, CancellationToken.None);
+        // 显式令 targetA 缓存失效，确保 primaryFirst 必定进入全树遍历并命中 primaryEntered 门闩（不依赖上一步后台预刷是否超预算）
+        engine.InvalidateWindow(targetA);
+        Task<ElementSnapshotSummary> primaryFirst = engine.ObserveTreeAsync(targetA, null, null, 150, 12, CancellationToken.None);
         try
         {
             await primaryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -924,7 +927,8 @@ public sealed partial class UiaTests
             engine.BeforeTreeNodeDequeueForTest = null;
         }
 
-        await primaryFirst;
+        ElementSnapshotSummary refreshedA = await primaryFirst;
+        inputA = Assert.Single(refreshedA.Elements, e => e.Fingerprint.Name == "输入框" && e.Fingerprint.ControlType == "Edit");
         Assert.Equal(0, engine.ActivePrimaryOpsForTest);
 
         // 逃生线程同窗已入队待执行任务取消：先占住主线程（targetA 慢预刷），再占住逃生线程（targetB）并取消排队中的第二个 targetB 请求
@@ -953,14 +957,14 @@ public sealed partial class UiaTests
             if (win.Hwnd == targetA.Hwnd && Interlocked.Exchange(ref bgHook2, 1) == 0)
             {
                 bgHoldEntered.TrySetResult();
-                bgHold2.Wait(1500);
+                bgHold2.Wait(TimeSpan.FromSeconds(15));
                 return;
             }
 
             if (win.Hwnd == targetB.Hwnd && Interlocked.Exchange(ref escHook2, 1) == 0)
             {
                 escapeHoldEntered.TrySetResult();
-                escapeHold2.Wait(1500);
+                escapeHold2.Wait(TimeSpan.FromSeconds(15));
             }
         };
 
