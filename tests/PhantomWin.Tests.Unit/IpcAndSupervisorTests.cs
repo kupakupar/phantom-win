@@ -106,13 +106,9 @@ public sealed class IpcAndSupervisorTests
         Assert.True(ping.Response.Success);
         int initialEpoch = ping.WorkerEpoch;
 
-        // Acquire write lock on window handle 0x1234 via a slow/dummy sequence or hold cancellation test:
-        // Verify SendRequestAsync distinguishes caller cancellation vs timeout gracefully.
+        // Already-canceled caller token results in OperationCanceledException without killing Worker.
         using CancellationTokenSource preCancelled = new();
-        preCancelled.CancelAfter(10);
-        await Task.Delay(30);
-
-        // Already-expired caller token results in TaskCanceledException.
+        preCancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             supervisor.SendRequestAsync(IpcMethod.Ping, "op-cancel", "{}", ct: preCancelled.Token));
 
