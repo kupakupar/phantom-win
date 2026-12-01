@@ -149,7 +149,8 @@ public sealed class OperationLedger
         bool confirmed,
         IReadOnlyList<GuardEventRecord>? guardEvents = null,
         bool globalFrozen = false,
-        bool persistToDisk = true)
+        bool persistToDisk = true,
+        IReadOnlyList<FlowStepReceipt>? flowSteps = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
         ArgumentNullException.ThrowIfNull(envelope);
@@ -171,7 +172,8 @@ public sealed class OperationLedger
                 CreatedAtUtc: createdAt,
                 UpdatedAtUtc: now,
                 LateGuardEvents: mergedEvents,
-                GlobalFrozen: globalFrozen);
+                GlobalFrozen: globalFrozen,
+                FlowSteps: flowSteps ?? existing?.FlowSteps);
 
             _entries[operationId] = completed;
             if (persistToDisk)

@@ -1120,6 +1120,35 @@ public sealed partial class PhantomWinMcpTools
         byte[]? afterPngBytes = null)
     {
         string safeDetail = SanitizeMcpDiagnosticText(detail);
+        FlowStepReceipt[] stepReceipts = BuildFlowStepReceipts(stepResults);
+        bool flowDispatched = stepReceipts.Any(r => r.Dispatched);
+        bool flowConfirmed = status == OperationStatus.Ok &&
+                             stepReceipts.Length == totalSteps &&
+                             stepReceipts.All(r => !r.SkippedOptional && r.Status == OperationStatus.Ok && r.Confirmed);
+        LedgerState flowLedgerState = status switch
+        {
+            OperationStatus.Ok => LedgerState.Confirmed,
+            OperationStatus.UnknownOutcome => LedgerState.Unknown,
+            _ => LedgerState.Failed
+        };
+        var flowEnvelope = new OperationEnvelope(
+            Status: status,
+            Reason: reason,
+            OperationId: flowOpId,
+            WindowRef: activeRef is { Value.Length: > 0 } ? activeRef : null,
+            Generation: 0,
+            WorkerEpoch: _supervisor.CurrentEpoch);
+        _ledger.Complete(
+            flowOpId,
+            flowLedgerState,
+            flowEnvelope,
+            dispatched: flowDispatched,
+            confirmed: flowConfirmed,
+            guardEvents: null,
+            globalFrozen: _circuitBreaker.IsGlobalFrozen,
+            persistToDisk: true,
+            flowSteps: stepReceipts);
+
         _auditLogger.Log(
             "run_flow",
             flowOpId,
@@ -1156,6 +1185,50 @@ public sealed partial class PhantomWinMcpTools
         return afterPngBytes is { Length: > 0 }
             ? CompactFormatter.ToToolResultWithImage(dto, afterPngBytes)
             : CompactFormatter.ToToolResult(dto);
+    }
+
+    private FlowStepReceipt[] BuildFlowStepReceipts(IReadOnlyList<FlowStepResult> stepResults)
+    {
+        if (stepResults.Count == 0)
+        {
+            return [];
+        }
+
+        var receipts = new FlowStepReceipt[stepResults.Count];
+        for (int i = 0; i < stepResults.Count; i++)
+        {
+            FlowStepResult s = stepResults[i];
+            bool skippedOptional = s.Detail is not null &&
+                                   s.Detail.StartsWith("[optional 跳过]", StringComparison.Ordinal);
+            bool dispatched;
+            bool confirmed;
+            if (!string.IsNullOrWhiteSpace(s.OperationId) &&
+                _ledger.TryGet(s.OperationId, out OperationLedgerEntry? subEntry) &&
+                subEntry is not null)
+            {
+                dispatched = subEntry.Dispatched;
+                confirmed = subEntry.Confirmed && !skippedOptional;
+            }
+            else
+            {
+                dispatched = !skippedOptional && s.Status is OperationStatus.Ok or OperationStatus.UnknownOutcome;
+                confirmed = !skippedOptional && s.Status == OperationStatus.Ok;
+            }
+
+            receipts[i] = new FlowStepReceipt(
+                StepIndex: s.StepIndex,
+                Kind: s.Kind,
+                WindowRef: s.WindowRef,
+                Status: s.Status,
+                Reason: s.Reason,
+                Dispatched: dispatched,
+                Confirmed: confirmed,
+                SkippedOptional: skippedOptional,
+                StepOperationId: s.OperationId,
+                Tier: s.Tier);
+        }
+
+        return receipts;
     }
 
     private CallToolResult BuildFlowFailure(

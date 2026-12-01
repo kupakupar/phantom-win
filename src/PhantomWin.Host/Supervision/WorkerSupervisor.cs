@@ -23,6 +23,7 @@ public sealed record WorkerCallResult(
 /// </summary>
 public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
 {
+    public const string StrictSiblingWorkerEnvVar = "PHANTOMWIN_STRICT_SIBLING_WORKER";
     public static readonly TimeSpan DefaultIdleTimeout = TimeSpan.FromMinutes(5);
     public const int DefaultRequestTimeoutMs = 5000;
     private const long SeqBaseStride = 1_000L;
@@ -48,9 +49,10 @@ public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
 
     public WorkerSupervisor(
         string? workerExecutablePath = null,
-        TimeSpan? idleTimeout = null)
+        TimeSpan? idleTimeout = null,
+        bool strictSiblingOnly = false)
     {
-        _workerExecutablePath = ResolveWorkerExecutablePath(workerExecutablePath);
+        _workerExecutablePath = ResolveWorkerExecutablePath(workerExecutablePath, strictSiblingOnly);
         _idleTimeout = idleTimeout ?? DefaultIdleTimeout;
         _jobHandle = CreateKillOnCloseJob();
         TimeSpan pollInterval = _idleTimeout < TimeSpan.FromSeconds(10)
@@ -174,6 +176,41 @@ public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         WorkerSession session = await GetOrStartSessionAsync(ct).ConfigureAwait(false);
         return session.Epoch;
+    }
+
+    /// <summary>
+    /// 主动对 Worker 发起 Ping 并校验构建版本与 IPC 协议版本与当前 Host 完全一致（供更新激活门禁与启动自检使用）。
+    /// </summary>
+    public async Task<PingResult> PingAndVerifyIdentityAsync(int timeoutMs = 4000, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        WorkerCallResult call = await SendRequestAsync(
+            IpcMethod.Ping,
+            operationId: $"probe-ping-{Guid.NewGuid():N}",
+            payloadJson: "{}",
+            timeoutMs: timeoutMs,
+            ct: ct).ConfigureAwait(false);
+
+        if (!call.Response.Success || string.IsNullOrWhiteSpace(call.Response.PayloadJson))
+        {
+            throw new InvalidOperationException(
+                $"Worker Ping 失败（error={call.Response.Error}, detail={call.Response.ErrorMessage ?? "empty"}）。");
+        }
+
+        PingResult ping = FrameCodec.DeserializePayload(call.Response.PayloadJson, PhantomWinJsonContext.Default.PingResult);
+        if (!string.Equals(ping.BuildVersion, PhantomWinBuildInfo.CurrentVersion, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Host/Worker 构建版本不匹配（host={PhantomWinBuildInfo.CurrentVersion}, worker={ping.BuildVersion ?? "<null>"}）。");
+        }
+
+        if (ping.IpcProtocolVersion != PhantomWinBuildInfo.IpcProtocolVersion)
+        {
+            throw new InvalidOperationException(
+                $"Host/Worker IPC 协议版本不匹配（host={PhantomWinBuildInfo.IpcProtocolVersion}, worker={ping.IpcProtocolVersion}）。");
+        }
+
+        return ping;
     }
 
     public async Task<WorkerCallResult> SendRequestAsync(
@@ -630,11 +667,19 @@ public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
             WorkerRestarted: false);
     }
 
-    public static string ResolveWorkerExecutablePath(string? explicitPath)
+    public static string ResolveWorkerExecutablePath(string? explicitPath, bool strictSiblingOnly = false)
     {
         if (!string.IsNullOrWhiteSpace(explicitPath))
         {
             return Path.GetFullPath(explicitPath);
+        }
+
+        string sibling = Path.Combine(AppContext.BaseDirectory, "PhantomWin.Worker.exe");
+        bool enforceSibling = strictSiblingOnly || IsTruthyEnv(Environment.GetEnvironmentVariable(StrictSiblingWorkerEnvVar));
+        if (enforceSibling)
+        {
+            // 发布包与更新激活门禁模式下严格锁定同目录 Worker，绝不读取 PHANTOMWIN_WORKER_PATH 或回退至源码开发目录。
+            return sibling;
         }
 
         string? envPath = Environment.GetEnvironmentVariable("PHANTOMWIN_WORKER_PATH");
@@ -643,7 +688,6 @@ public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
             return Path.GetFullPath(envPath);
         }
 
-        string sibling = Path.Combine(AppContext.BaseDirectory, "PhantomWin.Worker.exe");
         if (File.Exists(sibling))
         {
             return sibling;
@@ -687,6 +731,10 @@ public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
             ? ["Release", "Debug"]
             : ["Debug", "Release"];
     }
+
+    private static bool IsTruthyEnv(string? raw) =>
+        string.Equals(raw?.Trim(), "1", StringComparison.Ordinal) ||
+        string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
 
     private sealed class WorkerSession : IAsyncDisposable
     {

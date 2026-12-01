@@ -209,6 +209,43 @@ public sealed class OperationLedgerTests : IDisposable
             afterReleaseRestart.TryReserveIdempotencyKey(keyExpired, "op-exp-2", digestA, out _, out _));
     }
 
+    [Fact]
+    public void Complete_WithFlowStepReceipts_PersistsAndReloadsPerStepTerminalFacts()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
+        var ledger = new OperationLedger(_tempDir, clock);
+
+        FlowStepReceipt[] receipts =
+        [
+            new(0, "launch_app", "w_1", OperationStatus.Ok, ErrorCode.None, Dispatched: true, Confirmed: true, SkippedOptional: false, StepOperationId: "op-step-0", Tier: null),
+            new(1, "find_and_act", "w_1", OperationStatus.Rejected, ErrorCode.ERR_STALE_TARGET, Dispatched: false, Confirmed: false, SkippedOptional: true, StepOperationId: "op-step-1", Tier: "Tier1")
+        ];
+        var env = new OperationEnvelope(OperationStatus.Ok, ErrorCode.None, "op-flow-1", new WindowRef("w_1"), 0, 1);
+
+        OperationLedgerEntry saved = ledger.Complete(
+            "op-flow-1",
+            LedgerState.Confirmed,
+            env,
+            dispatched: true,
+            confirmed: false,
+            globalFrozen: false,
+            persistToDisk: true,
+            flowSteps: receipts);
+
+        Assert.NotNull(saved.FlowSteps);
+        Assert.Equal(2, saved.FlowSteps!.Count);
+        Assert.False(saved.Confirmed);
+
+        var reloaded = new OperationLedger(_tempDir, clock);
+        Assert.True(reloaded.TryGet("op-flow-1", out OperationLedgerEntry? restored));
+        Assert.NotNull(restored?.FlowSteps);
+        Assert.Equal(2, restored!.FlowSteps!.Count);
+        Assert.Equal("launch_app", restored.FlowSteps[0].Kind);
+        Assert.True(restored.FlowSteps[0].Confirmed);
+        Assert.True(restored.FlowSteps[1].SkippedOptional);
+        Assert.False(restored.FlowSteps[1].Dispatched);
+    }
+
     private sealed class TestTimeProvider(DateTimeOffset initialUtc) : TimeProvider
     {
         private DateTimeOffset _now = initialUtc;

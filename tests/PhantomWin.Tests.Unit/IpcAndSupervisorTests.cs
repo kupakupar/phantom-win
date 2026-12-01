@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
 using PhantomWin.Contracts.Errors;
+using PhantomWin.Contracts.Identity;
 using PhantomWin.Contracts.Ipc;
 using PhantomWin.Host.Supervision;
 using Xunit;
@@ -188,5 +189,35 @@ public sealed class IpcAndSupervisorTests
         Assert.Equal(ErrorCode.ERR_INTERNAL, second.Response.Error);
         Assert.False(second.Response.Dispatched);
         Assert.Equal(latchedEpoch, supervisor.CurrentEpoch);
+    }
+
+    [Fact]
+    public async Task WorkerSupervisor_PingAndVerifyIdentity_ReturnsMatchingBuildAndIpcProtocol()
+    {
+        await using WorkerSupervisor supervisor = new();
+        PingResult ping = await supervisor.PingAndVerifyIdentityAsync();
+
+        Assert.True(ping.WorkerPid > 0);
+        Assert.Equal(1, ping.WorkerEpoch);
+        Assert.Equal(PhantomWinBuildInfo.CurrentVersion, ping.BuildVersion);
+        Assert.Equal(PhantomWinBuildInfo.IpcProtocolVersion, ping.IpcProtocolVersion);
+    }
+
+    [Fact]
+    public void WorkerSupervisor_ResolveWorkerExecutablePath_StrictSiblingIgnoresEnvOverride()
+    {
+        string? prevEnv = Environment.GetEnvironmentVariable("PHANTOMWIN_WORKER_PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PHANTOMWIN_WORKER_PATH", @"C:\nonexistent\override\PhantomWin.Worker.exe");
+            string strictPath = WorkerSupervisor.ResolveWorkerExecutablePath(explicitPath: null, strictSiblingOnly: true);
+            string expectedSibling = Path.Combine(AppContext.BaseDirectory, "PhantomWin.Worker.exe");
+
+            Assert.Equal(expectedSibling, strictPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PHANTOMWIN_WORKER_PATH", prevEnv);
+        }
     }
 }

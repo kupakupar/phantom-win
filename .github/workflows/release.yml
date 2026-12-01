@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+concurrency:
+  group: phantom-win-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-pack:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Stable Tag Ancestor on main
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            Write-Host "Pre-release tag '$tag' detected; skipping main-ancestor check."
+            exit 0
+          }
+          git fetch origin main --depth=50
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Stable release tag '$tag' must point to a commit reachable from origin/main."
+          }
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build Solution (Release, zero warnings)
+        run: dotnet build PhantomWin.sln -c Release -warnaserror
+
+      - name: Architecture Fitness Tests
+        run: dotnet test tests/PhantomWin.Tests.Unit/PhantomWin.Tests.Unit.csproj -c Release --no-build --filter "FullyQualifiedName~ArchitectureTests" --verbosity normal
+
+      - name: Unit Tests
+        run: dotnet test tests/PhantomWin.Tests.Unit/PhantomWin.Tests.Unit.csproj -c Release --no-build --verbosity minimal
+
+      - name: Win32Msg Adapter & Security Tests
+        run: dotnet test tests/PhantomWin.Tests.Win32Msg/PhantomWin.Tests.Win32Msg.csproj -c Release --no-build --verbosity minimal
+
+      - name: Capture Non-Desktop Tests
+        run: dotnet test tests/PhantomWin.Tests.Capture/PhantomWin.Tests.Capture.csproj -c Release --no-build --filter "Category!=RequiresDefaultDesktop" --verbosity minimal
+
+      - name: Chromium Non-Foreground Tests
+        run: dotnet test tests/PhantomWin.Tests.Chromium/PhantomWin.Tests.Chromium.csproj -c Release --no-build --filter "Category!=MayAffectForeground" --verbosity minimal
+
+      - name: Pack Release Assets & Run Activation Probe
+        shell: pwsh
+        run: ./scripts/release-pack.ps1 -Tag $env:GITHUB_REF_NAME
+
+      - name: Attest Build Provenance (GitHub Artifact Attestation)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/release-stage/phantom-win-*.zip
+            dist/release-stage/manifest.json
+            dist/release-stage/files.sha256.json
+
+      - name: Upload Release Stage Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage
+          path: dist/release-stage
+          if-no-files-found: error
+
+  publish-draft-release:
+    needs: verify-and-pack
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release Stage Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-stage
+          path: dist/release-stage
+
+      - name: Create or Update Draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = Get-ChildItem -Path "dist/release-stage" -File | ForEach-Object { $_.FullName }
+          $notesTemplate = @'
+          ## PhantomWin __TAG__
+
+          - Built & verified on GitHub Actions (`windows-latest`, .NET 10, zero warnings, full test & architecture gates passed).
+          - Build provenance attested via GitHub Artifact Attestation.
+          - **Offline signing gate**: Download `manifest.json`, sign offline with `scripts/release-sign.ps1 -Sign`, upload `manifest.sig`, then publish this release.
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag)
+
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --draft --title "PhantomWin $tag" --notes $notes
+          }

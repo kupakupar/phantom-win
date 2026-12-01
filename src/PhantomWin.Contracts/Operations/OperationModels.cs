@@ -157,6 +157,21 @@ public enum LedgerState
     Unknown = 5
 }
 
+/// <summary>
+/// run_flow 逐步终态账本回执（仅记录脱敏后的结构化执行事实，绝不落盘密码或不可信原文）。
+/// </summary>
+public sealed record FlowStepReceipt(
+    int StepIndex,
+    string Kind,
+    string? WindowRef,
+    OperationStatus Status,
+    ErrorCode Reason,
+    bool Dispatched,
+    bool Confirmed,
+    bool SkippedOptional,
+    string? StepOperationId = null,
+    string? Tier = null);
+
 public sealed record OperationLedgerEntry(
     string OperationId,
     LedgerState State,
@@ -166,7 +181,8 @@ public sealed record OperationLedgerEntry(
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset UpdatedAtUtc,
     IReadOnlyList<GuardEventRecord> LateGuardEvents,
-    bool GlobalFrozen);
+    bool GlobalFrozen,
+    IReadOnlyList<FlowStepReceipt>? FlowSteps = null);
 
 public sealed record ProbeEnvironmentInfo(
     string OsCaption,

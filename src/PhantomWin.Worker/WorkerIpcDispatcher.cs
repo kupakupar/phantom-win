@@ -36,7 +36,12 @@ internal static class WorkerIpcDispatcher
                 case IpcMethod.Ping:
                 {
                     string payload = FrameCodec.SerializePayload(
-                        new PingResult(Environment.ProcessId, epoch, startedAt),
+                        new PingResult(
+                            Environment.ProcessId,
+                            epoch,
+                            startedAt,
+                            PhantomWinBuildInfo.CurrentVersion,
+                            PhantomWinBuildInfo.IpcProtocolVersion),
                         PhantomWinJsonContext.Default.PingResult);
                     return new IpcResponse(request.RequestId, true, ErrorCode.None, null, true, payload);
                 }

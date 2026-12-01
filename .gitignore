@@ -17,3 +17,7 @@ docs/v4.1-*
 docs/codex-*
 docs/claude-*
 docs/phantomwin-plan-v1.md
+
+# Offline release signing private keys must never enter version control
+*.key.pem
+.phantom-win-keys/

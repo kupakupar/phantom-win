@@ -636,13 +636,23 @@ public sealed partial class UiaTests
             long walksBefore = engine.FullWalkCount;
 
             ElementSnapshotSummary obs = await engine.ObserveTreeAsync(target, query: null, scopeElement: null, maxNodes: 150, maxDepth: 12, CancellationToken.None);
-            Assert.Equal(hitsBefore + 1, engine.EventCacheFastPathHitCount);
-            Assert.Equal(walksBefore, engine.FullWalkCount);
+            long fastDelta = engine.EventCacheFastPathHitCount - hitsBefore;
+            long walkDelta = engine.FullWalkCount - walksBefore;
+            // 慢机上 WPF 跨进程 UIA 事件可能晚于预刷到达而安全退回全量遍历；无论命中快路径还是退回重读，绝不允许混合快照。
+            Assert.Equal(1, fastDelta + walkDelta);
 
             input = Assert.Single(obs.Elements, e => e.Fingerprint.Name == "输入框" && e.Fingerprint.ControlType == "Edit");
             Assert.Equal(value, input.SafeValuePreview);
             Assert.Single(obs.Elements, e => e.Fingerprint.Name == $"input:{value}" && e.Fingerprint.ControlType == "Text");
         }
+
+        // 无外部写变更的稳态连读必须确定性命中事件缓存快路径
+        long quietHitsBefore = engine.EventCacheFastPathHitCount;
+        long quietWalksBefore = engine.FullWalkCount;
+        ElementSnapshotSummary quietObs = await engine.ObserveTreeAsync(target, query: null, scopeElement: null, maxNodes: 150, maxDepth: 12, CancellationToken.None);
+        Assert.Equal(quietHitsBefore + 1, engine.EventCacheFastPathHitCount);
+        Assert.Equal(quietWalksBefore, engine.FullWalkCount);
+        Assert.Single(quietObs.Elements, e => e.Fingerprint.Name == "input:sync-round-4" && e.Fingerprint.ControlType == "Text");
 
         // 未经后台预刷直接 observe 也必须同步全量重采且同时包含新文本框值与新兄弟标签
         long walksBeforeImmediate = engine.FullWalkCount;
@@ -684,21 +694,21 @@ public sealed partial class UiaTests
         ElementSnapshotSummary baselineA = await engine.ObserveTreeAsync(targetA, query: null, scopeElement: null, maxNodes: 150, maxDepth: 12, CancellationToken.None);
         ObservedElement inputA = Assert.Single(baselineA.Elements, e => e.Fingerprint.Name == "输入框" && e.Fingerprint.ControlType == "Edit");
 
-        // 2. 在 A 上执行 SetText("trigger-hang")，写后第 2 次 GetChildrenCore（后台预刷）将阻塞
-        OperationResult setHang = await engine.ExecuteAsync(
-            "op-trigger-hang-a",
+        // 2. 在 A 上执行一次写操作令缓存失效，随后用确定性门闩阻塞后台预刷（不叠加额外夹具卡死）
+        OperationResult setDirty = await engine.ExecuteAsync(
+            "op-barrier-slow-a",
             winRefA,
             targetA,
             workerEpoch: 1,
             inputA.Ref,
             ActionKind.SetText,
-            textValue: "trigger-hang",
+            textValue: "barrier-slow-a",
             desiredToggle: null,
             scrollH: null,
             scrollV: null,
             CancellationToken.None);
-        Assert.Equal(OperationStatus.Ok, setHang.Envelope.Status);
-        Assert.True(setHang.Confirmed);
+        Assert.Equal(OperationStatus.Ok, setDirty.Envelope.Status);
+        Assert.True(setDirty.Confirmed);
 
         var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var bgRelease = new ManualResetEventSlim(false);
@@ -709,7 +719,8 @@ public sealed partial class UiaTests
             if (win.Hwnd == targetA.Hwnd && Interlocked.Exchange(ref bgHooked, 1) == 0)
             {
                 bgEntered.TrySetResult();
-                bgRelease.Wait(1200);
+                // 显式门闩 + 15s 外层看门狗，由测试在 B 完成后主动释放，避免慢机上过早自行放行
+                bgRelease.Wait(TimeSpan.FromSeconds(15));
             }
         };
 
@@ -732,7 +743,6 @@ public sealed partial class UiaTests
             await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             // 3. 当 A 正在主 UIA 线程后台预刷卡顿期间，对健康窗口 B 发起前台 observe、wait_for 与 execute，必须命中逃生线程并在 A 释放前完成
-            var swB = Stopwatch.StartNew();
             ElementSnapshotSummary obsB = await engine.ObserveTreeAsync(
                 targetB,
                 query: null,
@@ -747,7 +757,7 @@ public sealed partial class UiaTests
                 WaitConditionKind.TextContains,
                 queryOrProperty: null,
                 expectedValue: "count:0",
-                timeoutMs: 800,
+                timeoutMs: 3000,
                 CancellationToken.None);
             Assert.True(waitB.Matched, waitB.Detail);
 
@@ -763,18 +773,16 @@ public sealed partial class UiaTests
                 scrollH: null,
                 scrollV: null,
                 CancellationToken.None);
-            swB.Stop();
             long bCompletedTicks = Stopwatch.GetTimestamp();
 
             Assert.Equal(OperationStatus.Ok, invokeB.Envelope.Status);
             Assert.True(invokeB.Confirmed);
-            Assert.True(swB.ElapsedMilliseconds < 700, $"窗口 A 后台慢预刷不应阻塞窗口 B 前台请求，实际耗时 {swB.ElapsedMilliseconds}ms");
             Assert.True(engine.EscapeRouteCount >= 3, $"窗口 B 的 Observe/WaitFor/Execute 应经逃生线程执行，实际 EscapeRouteCount={engine.EscapeRouteCount}");
             Assert.False(bgRefreshA.IsCompleted);
             Assert.Equal(0L, Volatile.Read(ref aCompletedTicks));
 
             bgRelease.Set();
-            await bgRefreshA;
+            await bgRefreshA.WaitAsync(TimeSpan.FromSeconds(10));
             long finalACompletedTicks = Volatile.Read(ref aCompletedTicks);
             Assert.True(finalACompletedTicks > 0 && bCompletedTicks < finalACompletedTicks,
                 $"窗口 B 应在窗口 A 预刷完成前独立结束（bTicks={bCompletedTicks}, aTicks={finalACompletedTicks}）");
@@ -2167,5 +2175,143 @@ public sealed partial class UiaTests
         Assert.Null(singleMultiUia.Target);
         Assert.Equal(ErrorCode.ERR_AMBIGUOUS_TARGET, singleMultiUia.ErrorCode);
         Assert.Equal(PhantomWin.Ocr.OcrBindingRejectionReason.TextAmbiguity, singleMultiUia.RejectionReason);
+    }
+
+    [Fact]
+    public void SubtreeEventCache_HasLiveValueDiverged_DetectsValueAndStateChanges()
+    {
+        var fp = new ElementFingerprint([1, 1], "Edit", "txt", "输入框", "h1", 1, new ScreenRect(0, 0, 100, 30));
+        var baseline = new ObservedElement(new ElementRef(1, 1), fp, true, false, false, [ActionKind.SetText], SafeValuePreview: "alpha");
+        var unchanged = baseline with { };
+        var valueChanged = baseline with { SafeValuePreview = "beta" };
+        var enabledChanged = baseline with { IsEnabled = false };
+
+        Assert.False(SubtreeEventCache.HasLiveValueDiverged(baseline, unchanged));
+        Assert.True(SubtreeEventCache.HasLiveValueDiverged(baseline, valueChanged));
+        Assert.True(SubtreeEventCache.HasLiveValueDiverged(baseline, enabledChanged));
+    }
+
+    [Fact]
+    public async Task UiaEngine_EventDrivenSubtreeCache_ExternalEditBeforeEvent_NeverReturnsMixedSnapshot()
+    {
+        using FixtureWpfSession fixture = await FixtureWpfSession.StartAsync(title: "UiaTests-SyncLabelOnInput-ExternalEdit");
+        WindowIdentity target = fixture.Identity;
+        var windowRef = new WindowRef("w_ext_edit");
+
+        using var observerEngine = new UiaEngine(workerEpoch: 1);
+        using var externalMutator = new UiaEngine(workerEpoch: 2);
+
+        _ = await observerEngine.ObserveTreeAsync(target, null, null, 150, 12, CancellationToken.None);
+        _ = await observerEngine.ObserveTreeAsync(target, null, null, 150, 12, CancellationToken.None);
+        ElementSnapshotSummary extBaseline = await externalMutator.ObserveTreeAsync(target, null, null, 150, 12, CancellationToken.None);
+        ObservedElement extInput = Assert.Single(extBaseline.Elements, e => e.Fingerprint.Name == "输入框" && e.Fingerprint.ControlType == "Edit");
+
+        for (int i = 0; i < 3; i++)
+        {
+            string val = $"ext-val-{i}";
+            OperationResult setRes = await externalMutator.ExecuteAsync(
+                $"op-ext-{i}",
+                windowRef,
+                target,
+                workerEpoch: 2,
+                extInput.Ref,
+                ActionKind.SetText,
+                textValue: val,
+                desiredToggle: null,
+                scrollH: null,
+                scrollV: null,
+                CancellationToken.None);
+            Assert.Equal(OperationStatus.Ok, setRes.Envelope.Status);
+
+            ElementSnapshotSummary obs = await observerEngine.ObserveTreeAsync(target, null, null, 150, 12, CancellationToken.None);
+            ObservedElement obsInput = Assert.Single(obs.Elements, e => e.Fingerprint.Name == "输入框" && e.Fingerprint.ControlType == "Edit");
+            Assert.Equal(val, obsInput.SafeValuePreview);
+            Assert.Single(obs.Elements, e => e.Fingerprint.Name == $"input:{val}" && e.Fingerprint.ControlType == "Text");
+        }
+    }
+
+    [Fact]
+    public async Task UiaEngine_EscapeThreadColdStart_DoesNotHoldRouteLockAndSupportsCancellation()
+    {
+        using FixtureWpfSession fixtureA = await FixtureWpfSession.StartAsync(title: "UiaTests-EscapeInitLock-A");
+        using FixtureWpfSession fixtureB = await FixtureWpfSession.StartAsync(title: "UiaTests-EscapeInitLock-B");
+        WindowIdentity targetA = fixtureA.Identity;
+        WindowIdentity targetB = fixtureB.Identity;
+        var winRefA = new WindowRef("w_initlock_a");
+
+        using var engine = new UiaEngine(workerEpoch: 1);
+
+        _ = await engine.ObserveTreeAsync(targetA, null, null, 150, 12, CancellationToken.None);
+        ElementSnapshotSummary baseA = await engine.ObserveTreeAsync(targetA, null, null, 150, 12, CancellationToken.None);
+        ObservedElement inputA = Assert.Single(baseA.Elements, e => e.Fingerprint.Name == "输入框" && e.Fingerprint.ControlType == "Edit");
+        OperationResult dirtyA = await engine.ExecuteAsync(
+            "op-dirty-lock-a",
+            winRefA,
+            targetA,
+            workerEpoch: 1,
+            inputA.Ref,
+            ActionKind.SetText,
+            textValue: "dirty-a",
+            desiredToggle: null,
+            scrollH: null,
+            scrollV: null,
+            CancellationToken.None);
+        Assert.Equal(OperationStatus.Ok, dirtyA.Envelope.Status);
+
+        var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var bgRelease = new ManualResetEventSlim(false);
+        int bgHooked = 0;
+        engine.BeforeTreeNodeDequeueForTest = (win, _) =>
+        {
+            if (win.Hwnd == targetA.Hwnd && Interlocked.Exchange(ref bgHooked, 1) == 0)
+            {
+                bgEntered.TrySetResult();
+                bgRelease.Wait(TimeSpan.FromSeconds(15));
+            }
+        };
+
+        var factoryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var factoryRelease = new ManualResetEventSlim(false);
+        engine.EscapeThreadFactoryForTest = () =>
+        {
+            factoryEntered.TrySetResult();
+            factoryRelease.Wait(TimeSpan.FromSeconds(15));
+            return new UiaThread(UiaThread.DefaultConnectionTimeoutMs, UiaThread.DefaultTransactionTimeoutMs, "PhantomWin.Uia.Escape.Test");
+        };
+
+        try
+        {
+            Task bgTask = engine.RefreshSubscribedCacheAsync(targetA, CancellationToken.None);
+            await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            using var cancelB = new CancellationTokenSource();
+            Task<ElementSnapshotSummary> canceledEscape = engine.ObserveTreeAsync(targetB, null, null, 150, 12, cancelB.Token);
+            await factoryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // 逃生线程冷启动阻塞期间，_routeLock 未被持有：可立即读取活跃槽位计数而不死锁
+            Assert.Equal(1, engine.ActiveEscapeOpsForTest);
+
+            // 取消等待方应立即取消并释放槽位，同时后台工厂放行后后续逃生请求仍能复用成功
+            cancelB.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledEscape.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, engine.ActiveEscapeOpsForTest);
+
+            factoryRelease.Set();
+            ElementSnapshotSummary obsB = await engine.ObserveTreeAsync(targetB, null, null, 150, 12, CancellationToken.None);
+            Assert.Contains(obsB.Elements, e => e.Fingerprint.Name == "提交" && e.Fingerprint.ControlType == "Button");
+            Assert.True(engine.HasEscapeThreadForTest);
+
+            bgRelease.Set();
+            await bgTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(0, engine.ActivePrimaryOpsForTest);
+            Assert.Equal(0, engine.ActiveEscapeOpsForTest);
+        }
+        finally
+        {
+            factoryRelease.Set();
+            bgRelease.Set();
+            engine.BeforeTreeNodeDequeueForTest = null;
+            engine.EscapeThreadFactoryForTest = null;
+        }
     }
 }

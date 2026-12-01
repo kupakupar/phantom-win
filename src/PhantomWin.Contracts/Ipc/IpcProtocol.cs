@@ -118,7 +118,9 @@ public sealed record WaitForResult(
 public sealed record PingResult(
     int WorkerPid,
     int WorkerEpoch,
-    DateTimeOffset StartedAtUtc);
+    DateTimeOffset StartedAtUtc,
+    string? BuildVersion = null,
+    int IpcProtocolVersion = 0);
 
 public sealed record CaptureFramePayload(
     WindowIdentity Target,
@@ -302,6 +304,7 @@ public sealed record ManagedBrowserActionPayload(
 [JsonSerializable(typeof(WindowProfile))]
 [JsonSerializable(typeof(WindowSummary))]
 [JsonSerializable(typeof(GuardEventRecord))]
+[JsonSerializable(typeof(FlowStepReceipt))]
 [JsonSerializable(typeof(OperationLedgerEntry))]
 [JsonSerializable(typeof(CapabilityMatrixDocument))]
 [JsonSerializable(typeof(List<WindowSummary>))]

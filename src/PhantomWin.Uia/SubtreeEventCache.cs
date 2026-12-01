@@ -523,7 +523,8 @@ internal sealed unsafe class SubtreeEventCache
                 extracted.Record.IsPassword ||
                 !string.Equals(extracted.Observed.Fingerprint.ControlType, rec.Fingerprint.ControlType, StringComparison.Ordinal) ||
                 !string.Equals(extracted.Observed.Fingerprint.AutomationId, rec.Fingerprint.AutomationId, StringComparison.Ordinal) ||
-                !string.Equals(extracted.Observed.Fingerprint.Name, rec.Fingerprint.Name, StringComparison.Ordinal))
+                !string.Equals(extracted.Observed.Fingerprint.Name, rec.Fingerprint.Name, StringComparison.Ordinal) ||
+                HasLiveValueDiverged(workingNodes[nodeIndex].Observed, extracted.Observed))
             {
                 return false;
             }
@@ -541,6 +542,15 @@ internal sealed unsafe class SubtreeEventCache
             UiaInteropHelpers.ReleaseCom(ridCond);
         }
     }
+
+    /// <summary>
+    /// 检测实时值/切换态是否偏离缓存基线：若外部编辑早于 UIA 事件回调发生，
+    /// 必须拒收快路径并退回整树重读，避免将新输入框值与旧兄弟标签拼成混合快照。
+    /// </summary>
+    internal static bool HasLiveValueDiverged(ObservedElement baseline, ObservedElement live) =>
+        !string.Equals(baseline.SafeValuePreview, live.SafeValuePreview, StringComparison.Ordinal) ||
+        baseline.IsEnabled != live.IsEnabled ||
+        baseline.IsOffscreen != live.IsOffscreen;
 
     private bool TryFindLeastRecentlyUsedKey(out (long Hwnd, long Generation) oldestKey)
     {

@@ -47,8 +47,7 @@ public sealed class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposable
     private readonly PatternExecutor _patternExecutor;
     private readonly ReadbackConfirmer _readbackConfirmer;
     private readonly Waiter _waiter;
-    private UiaThread? _escapeThread;
-    private Thread? _escapeThreadWorkerForTest;
+    private readonly EscapeThreadInitializer _escapeInitializer = new();
     private long _nextRouteTokenId;
     private long _escapeRouteCount;
     private (long Hwnd, long Generation, long TokenId)? _pendingPrimaryBg;
@@ -129,18 +128,15 @@ public sealed class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposable
         set => _waiter.BeforeElementEvaluateForTest = value;
     }
 
-    internal bool HasEscapeThreadForTest
-    {
-        get
-        {
-            lock (_routeLock)
-            {
-                return _escapeThread is not null;
-            }
-        }
-    }
+    internal bool HasEscapeThreadForTest => _escapeInitializer.HasInstance;
 
-    internal bool EscapeThreadIsAliveForTest => Volatile.Read(ref _escapeThreadWorkerForTest)?.IsAlive ?? false;
+    internal bool EscapeThreadIsAliveForTest => _escapeInitializer.WorkerThreadForTest?.IsAlive ?? false;
+
+    internal Func<UiaThread>? EscapeThreadFactoryForTest
+    {
+        get => _escapeInitializer.FactoryForTest;
+        set => _escapeInitializer.FactoryForTest = value;
+    }
 
     internal bool TryGetEventCacheStateForTest(
         WindowIdentity target,
@@ -1292,12 +1288,12 @@ public sealed class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposable
                      Stopwatch.GetElapsedTime(ef.StartTicks).TotalMilliseconds >= 100.0);
             }
 
-            UiaThread selectedThread;
+            UiaThread? selectedThread;
             long fgTokenId = 0;
 
             if (useEscape)
             {
-                selectedThread = GetOrCreateEscapeThreadLocked();
+                _escapeInitializer.TryGetReady(out selectedThread);
                 IncrementWindowOpsLocked(_escapeWindowOps, key);
                 Interlocked.Increment(ref _escapeRouteCount);
             }
@@ -1325,6 +1321,11 @@ public sealed class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposable
                         }
                     }
                 }
+            }
+
+            if (selectedThread is null)
+            {
+                return _escapeInitializer.InvokeAfterInitAsync(work, ReleaseSlot, () => _disposed, ct);
             }
 
             try
@@ -1359,23 +1360,6 @@ public sealed class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposable
                 throw;
             }
         }
-    }
-
-    private UiaThread GetOrCreateEscapeThreadLocked()
-    {
-        if (_escapeThread is not null)
-        {
-            return _escapeThread;
-        }
-
-        // UIAutomationCore.dll 在进程内全局共享 CUIAutomation8.ConnectionTimeout/TransactionTimeout；
-        // 仅当主 UIA 线程正在执行另一窗口预刷或卡顿时才惰性启用逃生线程，且保持默认超时阈值。
-        _escapeThread = new UiaThread(
-            UiaThread.DefaultConnectionTimeoutMs,
-            UiaThread.DefaultTransactionTimeoutMs,
-            "PhantomWin.Uia.Escape");
-        Volatile.Write(ref _escapeThreadWorkerForTest, _escapeThread.WorkerThreadForTest);
-        return _escapeThread;
     }
 
     private static void IncrementWindowOpsLocked(Dictionary<(long Hwnd, long Generation), int> map, (long Hwnd, long Generation) key)
@@ -1419,7 +1403,6 @@ public sealed class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposable
 
     public void Dispose()
     {
-        UiaThread? escapeToDispose;
         lock (_routeLock)
         {
             if (_disposed)
@@ -1428,9 +1411,9 @@ public sealed class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposable
             }
 
             _disposed = true;
-            escapeToDispose = _escapeThread;
-            _escapeThread = null;
         }
+
+        UiaThread? escapeToDispose = _escapeInitializer.DetachForDispose();
 
         try
         {

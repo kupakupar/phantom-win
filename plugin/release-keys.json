@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "ES256-P1363",
+  "activeKeyId": "release-2026",
+  "keys": [
+    {
+      "keyId": "release-2026",
+      "status": "active",
+      "createdAtUtc": "2026-12-01T20:09:50.4087960+00:00",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "fjSWidoaItqlR2fd2AF8IgxESgJbdjggFVbh6xLpsho",
+        "y": "6eVx6WYOKYlGKMMjnF5yYAnuCx1I__Qy0seOqNHYBQo"
+      },
+      "spkiPem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjSWidoaItqlR2fd2AF8IgxESgJb\ndjggFVbh6xLpshrp5XHpZg4piUYowyOcXnJgCe4LHUj/9DLSx46o0dgFCg==\n-----END PUBLIC KEY-----"
+    }
+  ]
+}
