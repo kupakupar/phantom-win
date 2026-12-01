@@ -120,9 +120,18 @@ public sealed class CaptureComponentAndValidationTests
             () => engine.CaptureAsync(window.Identity, null, CancellationToken.None));
         Assert.Equal(ErrorCode.ERR_CAPTURE_PROTECTED, ex2.ErrorCode);
 
-        // 验证桌面隔离环境对 WGC GraphicsCaptureItem.Size 的真实响应（只读探针）
+        // 验证桌面隔离环境对 WGC GraphicsCaptureItem.Size 的真实响应（只读诊断探针；无头 CI 会话可能返回 E_ACCESSDENIED）
         string desktop = WindowEnumerator.GetCurrentDesktopName();
-        GraphicsCaptureItem? tryItem = GraphicsCaptureItem.TryCreateFromWindowId(new Windows.UI.WindowId((ulong)window.Hwnd));
-        _output.WriteLine($"Desktop={desktop}, ExtBounds={ext.Width}x{ext.Height}, TryCreateFromWindowId={(tryItem is null ? "null" : $"{tryItem.Size.Width}x{tryItem.Size.Height}")}");
+        string probeResult;
+        try
+        {
+            GraphicsCaptureItem? tryItem = GraphicsCaptureItem.TryCreateFromWindowId(new Windows.UI.WindowId((ulong)window.Hwnd));
+            probeResult = tryItem is null ? "null" : $"{tryItem.Size.Width}x{tryItem.Size.Height}";
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            probeResult = $"UnauthorizedAccess({ex.Message.Trim()})";
+        }
+        _output.WriteLine($"Desktop={desktop}, ExtBounds={ext.Width}x{ext.Height}, TryCreateFromWindowId={probeResult}");
     }
 }
