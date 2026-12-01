@@ -15,6 +15,7 @@ public sealed class V2ExtendedClickTests
     private const int IdLblCount = 1007;
 
     [Fact]
+    [Trait("Category", "RequiresInteractiveForegroundLock")]
     public async Task ClickAtFramePointExtended_AcceptsWpfAndElectron_AndKeepsForegroundAndCursorUntouched()
     {
         await using OffscreenWin32RawSession session = await OffscreenWin32RawSession.StartAsync("Win32Msg-V2Extended");

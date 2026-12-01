@@ -26,6 +26,7 @@ public sealed class V4ExtendedBackgroundActionsTests
     }
 
     [Fact]
+    [Trait("Category", "RequiresInteractiveForegroundLock")]
     public async Task DispatchAtFramePoint_HoverRightMiddleDoubleClickWheelAndDrag_KeepForegroundAndCursorUntouched()
     {
         await using OffscreenWin32RawSession session = await OffscreenWin32RawSession.StartAsync("Win32Msg-V4BgActions");

@@ -32,7 +32,7 @@ jobs:
         run: dotnet test tests/PhantomWin.Tests.Unit/PhantomWin.Tests.Unit.csproj -c Release --no-build --verbosity minimal
 
       - name: Win32Msg Adapter & Security Tests
-        run: dotnet test tests/PhantomWin.Tests.Win32Msg/PhantomWin.Tests.Win32Msg.csproj -c Release --no-build --verbosity minimal
+        run: dotnet test tests/PhantomWin.Tests.Win32Msg/PhantomWin.Tests.Win32Msg.csproj -c Release --no-build --filter "Category!=RequiresInteractiveForegroundLock" --verbosity minimal
 
       - name: Capture Non-Desktop Tests
         run: dotnet test tests/PhantomWin.Tests.Capture/PhantomWin.Tests.Capture.csproj -c Release --no-build --filter "Category!=RequiresDefaultDesktop" --verbosity minimal

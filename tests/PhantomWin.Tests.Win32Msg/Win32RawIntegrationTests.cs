@@ -133,6 +133,7 @@ public sealed class Win32RawIntegrationTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "RequiresInteractiveForegroundLock")]
     public async Task OffscreenWin32Raw_ButtonAndCommandSender_BmClickAndWmCommand_IncrementClickCount()
     {
         await using OffscreenWin32RawSession session = await OffscreenWin32RawSession.StartAsync("Win32Msg-Button");
@@ -194,6 +195,7 @@ public sealed class Win32RawIntegrationTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "RequiresInteractiveForegroundLock")]
     public async Task OffscreenWin32Raw_CoordinateClickDispatcher_VerifiesLiveGeometry_ProbesCursor_AndClicksButton()
     {
         await using OffscreenWin32RawSession session = await OffscreenWin32RawSession.StartAsync("Win32Msg-Coord");
