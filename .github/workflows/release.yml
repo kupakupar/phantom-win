@@ -109,9 +109,13 @@ jobs:
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)
 
-          gh release view $tag 2>$null | Out-Null
+          $repo = $env:GITHUB_REPOSITORY
+          gh release view $tag --repo $repo 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --clobber
+            gh release upload $tag @assets --repo $repo --clobber
           } else {
-            gh release create $tag @assets --draft --title "PhantomWin $tag" --notes $notes
+            gh release create $tag @assets --repo $repo --draft --title "PhantomWin $tag" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create/upload failed with exit code $LASTEXITCODE"
           }
