@@ -115,7 +115,7 @@ internal sealed class EscapeThreadInitializer
         try
         {
             escapeThread = await GetOrCreateAsync(ct).ConfigureAwait(false);
-            ObjectDisposedException.ThrowIf(isDisposed(), nameof(UiaEngine));
+            ObjectDisposedException.ThrowIf(isDisposed(), typeof(UiaEngine));
             ct.ThrowIfCancellationRequested();
         }
         catch

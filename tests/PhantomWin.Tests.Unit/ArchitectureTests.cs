@@ -442,10 +442,9 @@ public sealed class ArchitectureTests
     [Fact]
     public void SourceCode_EnforcesPhantomWinEnvironmentSingleSourceOfTruth()
     {
-        var rawEnvLiteral = new Regex(@"""PHANTOMWIN_[A-Z0-9_]+""", RegexOptions.Compiled);
-        var rawAppDataCombine = new Regex(
-            @"SpecialFolder\.(?:Local)?ApplicationData[^\n;]*""PhantomWin""",
-            RegexOptions.Compiled);
+        var rawEnvLiteral = new Regex(@"\$?""PHANTOMWIN_", RegexOptions.Compiled);
+        var usesAppDataFolder = new Regex(@"SpecialFolder\.(?:Local)?ApplicationData\b", RegexOptions.Compiled);
+        var combinesPhantomWinDir = new Regex(@"Path\.Combine\s*\([^\n;]*""PhantomWin""", RegexOptions.Compiled);
 
         var violations = new List<string>();
         foreach (var (relPath, content) in EnumerateSrcCSharpFiles())
@@ -461,7 +460,7 @@ public sealed class ArchitectureTests
                 violations.Add($"{relPath} 硬编码了 PHANTOMWIN_* 环境变量字面量，请统一引用 PhantomWinEnvironment 常量。");
             }
 
-            if (rawAppDataCombine.IsMatch(codeOnly))
+            if (usesAppDataFolder.IsMatch(codeOnly) && combinesPhantomWinDir.IsMatch(codeOnly))
             {
                 violations.Add($"{relPath} 手工拼接了 AppData/PhantomWin 目录，请统一调用 PhantomWinEnvironment 路径解析辅助方法。");
             }
@@ -481,7 +480,7 @@ public sealed class ArchitectureTests
             "PhantomWin.Host/Tools/PhantomWinMcpTools.Flow.Contracts.cs"
         };
         var adHocJsonOptions = new Regex(
-            @"(?:new\s+JsonSerializerOptions\b|JsonSerializerOptions\s+\w+\s*=\s*new\s*\(\s*\))",
+            @"(?:new\s+JsonSerializerOptions\s*(?:\(\s*(?!PhantomWinJsonOptions\.)|\{)|JsonSerializerOptions\s+\w+\s*(?:\{\s*get;\s*\}\s*)?=\s*new\s*\()",
             RegexOptions.Compiled);
 
         var violations = new List<string>();
@@ -512,7 +511,9 @@ public sealed class ArchitectureTests
             "PhantomWin.Core/Identity/ExecutableTrustValidator.cs",
             "PhantomWin.Adapters.Chromium/Launch/LoopbackTcpOwnershipVerifier.cs"
         };
-        var rawImportAttr = new Regex(@"\[(?:DllImport|LibraryImport)\s*\(", RegexOptions.Compiled);
+        var rawImportAttr = new Regex(
+            @"(?:\[[^\]]*\b(?:DllImport|LibraryImport)\s*\(|\bNativeLibrary\.GetExport\s*\()",
+            RegexOptions.Compiled);
 
         var violations = new List<string>();
         foreach (var (relPath, content) in EnumerateSrcCSharpFiles())
@@ -525,7 +526,7 @@ public sealed class ArchitectureTests
             string codeOnly = StripSingleLineComments(content);
             if (rawImportAttr.IsMatch(codeOnly))
             {
-                violations.Add($"{relPath} 引入了未经批准的原始 [DllImport]/[LibraryImport]，请优先使用受控 CsWin32 NativeMethods.txt 或隔离在已审批互操作边界文件内。");
+                violations.Add($"{relPath} 引入了未经批准的原始 [DllImport]/[LibraryImport]/NativeLibrary.GetExport，请优先使用受控 CsWin32 NativeMethods.txt 或隔离在已审批互操作边界文件内。");
             }
         }
 
@@ -727,9 +728,12 @@ public sealed class ArchitectureTests
         return $"{t.Name}[{genericArgs}]";
     }
 
+    private static readonly Regex BlockCommentRegex = new(@"/\*[\s\S]*?\*/", RegexOptions.Compiled);
+
     private static string StripSingleLineComments(string content)
     {
-        string[] lines = content.Split('\n');
+        string withoutBlockComments = BlockCommentRegex.Replace(content, string.Empty);
+        string[] lines = withoutBlockComments.Split('\n');
         for (int i = 0; i < lines.Length; i++)
         {
             string trimmed = lines[i].TrimStart();

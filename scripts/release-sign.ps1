@@ -146,7 +146,12 @@ if ($GenerateKey) {
         try {
             $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
             & icacls.exe $PrivateKeyPath /inheritance:r /grant:r "${currentUser}:(R,W)" | Out-Null
-        } catch {}
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "icacls exited with code $LASTEXITCODE while tightening ACLs on '$PrivateKeyPath'. Please verify file permissions manually."
+            }
+        } catch {
+            Write-Warning "Failed to tighten NTFS ACLs on '$PrivateKeyPath': $($_.Exception.Message)"
+        }
 
         $keysList = New-Object System.Collections.ArrayList
         if (Test-Path $KeysPath) {

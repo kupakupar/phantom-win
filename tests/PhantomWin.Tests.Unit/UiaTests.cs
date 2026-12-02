@@ -2305,6 +2305,114 @@ public sealed partial class UiaTests
         }
     }
 
+    [Fact]
+    public async Task UiaEngine_EscapeRouteException_DoesNotDoubleDecrementActiveEscapeOps()
+    {
+        using FixtureWpfSession fixtureA = await FixtureWpfSession.StartAsync(title: "UiaTests-EscapeDoubleRelease-A");
+        using FixtureWpfSession fixtureB = await FixtureWpfSession.StartAsync(title: "UiaTests-EscapeDoubleRelease-B");
+        WindowIdentity targetA = fixtureA.Identity;
+        WindowIdentity targetB = fixtureB.Identity;
+        var winRefA = new WindowRef("w_dblrel_a");
+        using var engine = new UiaEngine(workerEpoch: 1);
+
+        _ = await engine.ObserveTreeAsync(targetA, null, null, 150, 12, CancellationToken.None);
+        ElementSnapshotSummary baseA = await engine.ObserveTreeAsync(targetA, null, null, 150, 12, CancellationToken.None);
+        ObservedElement inputA = Assert.Single(baseA.Elements, e => e.Fingerprint.Name == "输入框" && e.Fingerprint.ControlType == "Edit");
+        OperationResult dirtyA = await engine.ExecuteAsync(
+            "op-dirty-dblrel-a",
+            winRefA,
+            targetA,
+            workerEpoch: 1,
+            inputA.Ref,
+            ActionKind.SetText,
+            textValue: "dirty-dblrel",
+            desiredToggle: null,
+            scrollH: null,
+            scrollV: null,
+            CancellationToken.None);
+        Assert.Equal(OperationStatus.Ok, dirtyA.Envelope.Status);
+
+        var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var bgRelease = new ManualResetEventSlim(false);
+        var secondEscapeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var secondEscapeRelease = new ManualResetEventSlim(false);
+        int bgHooked = 0;
+        int targetBCalls = 0;
+
+        engine.BeforeTreeNodeDequeueForTest = (win, _) =>
+        {
+            if (win.Hwnd == targetA.Hwnd && Interlocked.Exchange(ref bgHooked, 1) == 0)
+            {
+                bgEntered.TrySetResult();
+                bgRelease.Wait(TimeSpan.FromSeconds(15));
+                return;
+            }
+
+            if (win.Hwnd == targetB.Hwnd)
+            {
+                int call = Interlocked.Increment(ref targetBCalls);
+                if (call == 1)
+                {
+                    throw new InvalidOperationException("simulated escape route failure");
+                }
+
+                if (call == 2)
+                {
+                    secondEscapeEntered.TrySetResult();
+                    secondEscapeRelease.Wait(TimeSpan.FromSeconds(15));
+                }
+            }
+        };
+
+        var factoryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var factoryRelease = new ManualResetEventSlim(false);
+        engine.EscapeThreadFactoryForTest = () =>
+        {
+            factoryEntered.TrySetResult();
+            factoryRelease.Wait(TimeSpan.FromSeconds(15));
+            return new UiaThread(UiaThread.DefaultConnectionTimeoutMs, UiaThread.DefaultTransactionTimeoutMs, "PhantomWin.Uia.Escape.DoubleReleaseTest");
+        };
+
+        try
+        {
+            Task bgTask = engine.RefreshSubscribedCacheAsync(targetA, CancellationToken.None);
+            await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // 两个针对同一窗口 targetB 的请求同时经过逃生冷启动路径
+            Task<ElementSnapshotSummary> escape1 = engine.ObserveTreeAsync(targetB, null, null, 150, 12, CancellationToken.None);
+            await factoryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Task<ElementSnapshotSummary> escape2 = engine.ObserveTreeAsync(targetB, null, null, 150, 12, CancellationToken.None);
+            Assert.Equal(2, engine.ActiveEscapeOpsForTest);
+
+            factoryRelease.Set();
+
+            // 无论哪一个逃生任务先抢到逃生线程并抛出异常，都绝不能重复释放槽位把第二个仍活跃的逃生操作计数归零
+            Task<ElementSnapshotSummary> firstCompleted = await Task.WhenAny(escape1, escape2).WaitAsync(TimeSpan.FromSeconds(5));
+            Task<ElementSnapshotSummary> remaining = ReferenceEquals(firstCompleted, escape1) ? escape2 : escape1;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => firstCompleted);
+            await secondEscapeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, engine.ActiveEscapeOpsForTest);
+
+            secondEscapeRelease.Set();
+            ElementSnapshotSummary obsB = await remaining.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Contains(obsB.Elements, e => e.Fingerprint.Name == "提交" && e.Fingerprint.ControlType == "Button");
+            Assert.Equal(0, engine.ActiveEscapeOpsForTest);
+
+            bgRelease.Set();
+            await bgTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(0, engine.ActivePrimaryOpsForTest);
+            Assert.Equal(0, engine.ActiveEscapeOpsForTest);
+        }
+        finally
+        {
+            factoryRelease.Set();
+            secondEscapeRelease.Set();
+            bgRelease.Set();
+            engine.BeforeTreeNodeDequeueForTest = null;
+            engine.EscapeThreadFactoryForTest = null;
+        }
+    }
+
     private static async Task<ElementSnapshotSummary> ObserveUntilEventCacheFastPathHitAsync(
         UiaEngine engine,
         WindowIdentity target,

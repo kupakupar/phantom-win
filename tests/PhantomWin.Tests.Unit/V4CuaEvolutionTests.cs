@@ -9,6 +9,7 @@ using PhantomWin.Contracts.Ipc;
 using PhantomWin.Contracts.Operations;
 using PhantomWin.Host.Registry;
 using PhantomWin.Host.Tools;
+using PhantomWin.Uia;
 using PhantomWin.Worker;
 using Xunit;
 
@@ -434,9 +435,14 @@ public sealed class V4CuaEvolutionTests
         Assert.False(DirectInputFallback.IsExactTargetForeground(IntPtr.Zero, new nint(0x1234)));
         Assert.False(DirectInputFallback.IsExactTargetForeground(new nint(0x9999), new nint(0x1234)));
 
-        // A-4：UIA 焦点密码回调返回 true 时必须阻断
+        // A-4：UIA 焦点密码回调返回 true 时必须阻断，且已释放的 UiaEngine 必须 fail-closed 返回 true
         Assert.True(DirectInputFallback.IsFocusedControlPassword(IntPtr.Zero, () => true));
         Assert.False(DirectInputFallback.IsFocusedControlPassword(IntPtr.Zero, () => false));
+        using (var disposedUia = new UiaEngine(workerEpoch: 1))
+        {
+            disposedUia.Dispose();
+            Assert.True(disposedUia.IsFocusedElementPassword());
+        }
 
         // A-10：Chromium / Electron / Cef / WebView2 禁用剪贴板 paste 直接返回 false 走纯 Unicode
         Assert.False(DirectClipboardGuard.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.Chromium));

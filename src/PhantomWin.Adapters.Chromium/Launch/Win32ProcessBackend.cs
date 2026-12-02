@@ -151,18 +151,17 @@ public sealed class Win32ChromiumProcessBackend : IChromiumProcessBackend
     {
         ct.ThrowIfCancellationRequested();
 
+        string? profileDir = ExtractUserDataDirectory(arguments);
+        if (string.IsNullOrWhiteSpace(profileDir))
+        {
+            throw new CdpException(ErrorCode.ERR_NOT_AUTHORIZED, "回环端口调试模式必须绑定隔离的 --user-data-dir 路径以校验 DevToolsActivePort。");
+        }
+
         (SafeFileHandle pinnedExeHandle, string verifiedPath, string? requiredSha256) = ValidateAndPinBrowserExecutable(
             executablePath,
             expectedPhysicalExecutablePath,
             expectedSha256,
             requireStandardInstallLocation);
-
-        string? profileDir = ExtractUserDataDirectory(arguments);
-        if (string.IsNullOrWhiteSpace(profileDir))
-        {
-            pinnedExeHandle.Dispose();
-            throw new CdpException(ErrorCode.ERR_NOT_AUTHORIZED, "回环端口调试模式必须绑定隔离的 --user-data-dir 路径以校验 DevToolsActivePort。");
-        }
 
         HANDLE jobHandle = default;
         Process? process = null;
@@ -620,10 +619,15 @@ public sealed class Win32ChromiumProcessBackend : IChromiumProcessBackend
 
     private static string? ExtractUserDataDirectory(IReadOnlyList<string> arguments)
     {
+        if (arguments is null)
+        {
+            return null;
+        }
+
         const string prefix = "--user-data-dir=";
         foreach (string arg in arguments)
         {
-            if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            if (arg is not null && arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             {
                 return arg[prefix.Length..].Trim();
             }

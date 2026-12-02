@@ -236,16 +236,10 @@ internal static class ActInputNormalizerAndRouter
             return true;
         }
 
-        foreach (string candidate in ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths())
+        if (ExecutableTrustValidator.TryResolveDefaultManagedBrowserExecutablePath(out string defaultManagedPath))
         {
-            if (!string.IsNullOrWhiteSpace(candidate) &&
-                File.Exists(candidate) &&
-                ExecutableTrustValidator.TryResolvePhysicalPath(candidate, out string physicalCandidate, out _) &&
-                BrowserCatalog.IsManagedChromiumBrowserExe(physicalCandidate))
-            {
-                resolvedPath = physicalCandidate;
-                return true;
-            }
+            resolvedPath = defaultManagedPath;
+            return true;
         }
 
         error = ErrorCode.ERR_UNSUPPORTED_BACKGROUND;

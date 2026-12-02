@@ -12,12 +12,17 @@ public static class PhantomWinJsonOptions
 
     public static JsonSerializerOptions CamelCaseEnumIndented { get; } = CreateCamelCaseEnum(writeIndented: true);
 
-    private static JsonSerializerOptions CreateCamelCaseEnum(bool writeIndented) => new()
+    private static JsonSerializerOptions CreateCamelCaseEnum(bool writeIndented)
     {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        WriteIndented = writeIndented,
-        Converters = { new JsonStringEnumConverter() }
-    };
+        var options = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            WriteIndented = writeIndented,
+            Converters = { new JsonStringEnumConverter() }
+        };
+        options.MakeReadOnly(populateMissingResolver: true);
+        return options;
+    }
 }

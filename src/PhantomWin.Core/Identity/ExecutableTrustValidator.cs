@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32.SafeHandles;
+using PhantomWin.Contracts.Identity;
 
 namespace PhantomWin.Core.Identity;
 
@@ -53,7 +54,7 @@ public static partial class ExecutableTrustValidator
 
     /// <summary>
     /// 按固定优先级返回 Windows 标准安装目录下的受管 Chromium 族浏览器候选路径（Edge → Chrome → Brave → Opera → Vivaldi → Chromium）。
-    /// 供 Host 预检与 Chromium 启动器共用，确保浏览器探测顺序与目录集合拥有唯一权威来源。
+    /// 自动过滤空根目录与非完全限定路径，供 Host 预检与 Chromium 启动器共用。
     /// </summary>
     public static string[] GetDefaultManagedBrowserCandidatePaths()
     {
@@ -61,23 +62,61 @@ public static partial class ExecutableTrustValidator
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
 
-        return
-        [
-            Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(pf, "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            Path.Combine(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            Path.Combine(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            Path.Combine(localAppData, "Programs", "Opera", "opera.exe"),
-            Path.Combine(pf, "Opera", "opera.exe"),
-            Path.Combine(localAppData, "Vivaldi", "Application", "vivaldi.exe"),
-            Path.Combine(pf, "Vivaldi", "Application", "vivaldi.exe"),
-            Path.Combine(localAppData, "Chromium", "Application", "chromium.exe")
-        ];
+        var candidates = new List<string>(14);
+        AddIfRooted(candidates, pf86, "Microsoft", "Edge", "Application", "msedge.exe");
+        AddIfRooted(candidates, pf, "Microsoft", "Edge", "Application", "msedge.exe");
+        AddIfRooted(candidates, localAppData, "Microsoft", "Edge", "Application", "msedge.exe");
+        AddIfRooted(candidates, pf, "Google", "Chrome", "Application", "chrome.exe");
+        AddIfRooted(candidates, pf86, "Google", "Chrome", "Application", "chrome.exe");
+        AddIfRooted(candidates, localAppData, "Google", "Chrome", "Application", "chrome.exe");
+        AddIfRooted(candidates, pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+        AddIfRooted(candidates, pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+        AddIfRooted(candidates, localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+        AddIfRooted(candidates, localAppData, "Programs", "Opera", "opera.exe");
+        AddIfRooted(candidates, pf, "Opera", "opera.exe");
+        AddIfRooted(candidates, localAppData, "Vivaldi", "Application", "vivaldi.exe");
+        AddIfRooted(candidates, pf, "Vivaldi", "Application", "vivaldi.exe");
+        AddIfRooted(candidates, localAppData, "Chromium", "Application", "chromium.exe");
+        return candidates.ToArray();
+
+        static void AddIfRooted(List<string> list, string root, params string[] segments)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root))
+            {
+                return;
+            }
+
+            string combined = root;
+            for (int i = 0; i < segments.Length; i++)
+            {
+                combined = Path.Combine(combined, segments[i]);
+            }
+
+            if (Path.IsPathFullyQualified(combined))
+            {
+                list.Add(combined);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 按权威候选顺序探测本机已安装且通过物理路径穿透与托管浏览器白名单校验的首个默认浏览器路径。
+    /// </summary>
+    public static bool TryResolveDefaultManagedBrowserExecutablePath(out string resolvedPath)
+    {
+        foreach (string candidate in GetDefaultManagedBrowserCandidatePaths())
+        {
+            if (File.Exists(candidate) &&
+                TryResolvePhysicalPath(candidate, out string physicalCandidate, out _) &&
+                BrowserCatalog.IsManagedChromiumBrowserExe(physicalCandidate))
+            {
+                resolvedPath = physicalCandidate;
+                return true;
+            }
+        }
+
+        resolvedPath = string.Empty;
+        return false;
     }
 
     public static ExecutableTrustDecision ValidateManagedBrowserExecutable(

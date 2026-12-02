@@ -114,38 +114,39 @@ public sealed partial class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposa
 
     /// <summary>
     /// 检测当前桌面 UIA 焦点控件是否为密码框（IsPassword=true），用于直达键盘注入前无条件阻断。
+    /// 遵循 A-4 fail-closed 原则：引擎已释放、探针超时或 UIA 读取异常无法确认安全时一律返回 <c>true</c>（阻断注入）。
     /// </summary>
     public bool IsFocusedElementPassword(int timeoutMs = 150)
     {
         if (_router.IsDisposed)
         {
-            return false;
+            return true;
         }
 
         try
         {
-            Task<bool> task = _router.InvokePrimaryDirectAsync(uia =>
+            Task<bool> task = _router.InvokePasswordProbeAsync(uia =>
             {
-                try
-                {
-                    IUIAutomationElement? focused = uia.GetFocusedElement();
-                    if (focused is null)
-                    {
-                        return false;
-                    }
-
-                    return focused.CurrentIsPassword != 0;
-                }
-                catch
+                IUIAutomationElement? focused = uia.GetFocusedElement();
+                if (focused is null)
                 {
                     return false;
                 }
+
+                try
+                {
+                    return focused.CurrentIsPassword != 0;
+                }
+                finally
+                {
+                    UiaInteropHelpers.ReleaseComReference(focused);
+                }
             });
-            return task.Wait(Math.Clamp(timeoutMs, 20, 1000)) && task.Result;
+            return !task.Wait(Math.Clamp(timeoutMs, 20, 1000)) || task.Result;
         }
         catch
         {
-            return false;
+            return true;
         }
     }
 

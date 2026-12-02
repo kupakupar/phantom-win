@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using PhantomWin.Adapters.Chromium.Cdp;
+using PhantomWin.Contracts.Configuration;
 using PhantomWin.Contracts.Errors;
 using PhantomWin.Core.Identity;
 
@@ -343,12 +344,9 @@ public sealed class ManagedChromiumLauncher
             return Path.GetFullPath(explicitPath.Trim());
         }
 
-        foreach (string candidate in ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths())
+        if (ExecutableTrustValidator.TryResolveDefaultManagedBrowserExecutablePath(out string resolved))
         {
-            if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
-            {
-                return candidate;
-            }
+            return resolved;
         }
 
         throw new CdpException(ErrorCode.ERR_WINDOW_NOT_FOUND, "未找到可用的 Chromium/Edge 可执行文件，且未显式指定 ExecutablePath。");
@@ -365,7 +363,7 @@ public sealed class ManagedChromiumLauncher
         {
             string root = !string.IsNullOrWhiteSpace(options.ProfileRootDirectory)
                 ? Path.GetFullPath(options.ProfileRootDirectory.Trim())
-                : Path.Combine(Path.GetTempPath(), "PhantomWin", "chromium-profiles");
+                : Path.Combine(Path.GetTempPath(), PhantomWinEnvironment.AppFolderName, "chromium-profiles");
             profilePath = Path.Combine(root, $"profile-{Guid.NewGuid():N}");
         }
 
@@ -437,7 +435,7 @@ public sealed class ManagedChromiumLauncher
     {
         string root = !string.IsNullOrWhiteSpace(profileRootDirectory)
             ? Path.GetFullPath(profileRootDirectory.Trim())
-            : Path.Combine(Path.GetTempPath(), "PhantomWin", "chromium-profiles");
+            : Path.Combine(Path.GetTempPath(), PhantomWinEnvironment.AppFolderName, "chromium-profiles");
         if (!Directory.Exists(root))
         {
             return;

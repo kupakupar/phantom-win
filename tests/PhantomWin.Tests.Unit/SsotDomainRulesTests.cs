@@ -139,6 +139,13 @@ public sealed class SsotDomainRulesTests
         Assert.Contains('\n', indented);
         Assert.Contains("\"framework\":\"Wpf\"", compact);
 
+        Assert.True(PhantomWinJsonOptions.CamelCaseEnum.IsReadOnly);
+        Assert.True(PhantomWinJsonOptions.CamelCaseEnumIndented.IsReadOnly);
+
+        string[] browserCandidates = ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths();
+        Assert.NotEmpty(browserCandidates);
+        Assert.All(browserCandidates, p => Assert.True(Path.IsPathFullyQualified(p), $"候选浏览器路径必须为完全限定路径: {p}"));
+
         AdmissionKey? restored = JsonSerializer.Deserialize<AdmissionKey>(compact.ToUpperInvariant(), PhantomWinJsonOptions.CamelCaseEnum);
         Assert.NotNull(restored);
         Assert.Equal(WindowFramework.Wpf, restored!.Framework);

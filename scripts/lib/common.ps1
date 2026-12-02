@@ -1,4 +1,4 @@
-# PhantomWin 脚本公共基础设施（SSOT，兼容 Windows PowerShell 5.1 与 PowerShell 7+）
+﻿# PhantomWin 脚本公共基础设施（SSOT，兼容 Windows PowerShell 5.1 与 PowerShell 7+）
 
 function Initialize-PhantomWinDotNetPath {
     $dotnetRoot = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet"
@@ -40,15 +40,15 @@ function Write-Utf8FileAtomic {
             $fs.Dispose()
         }
 
-        if (Test-Path $TargetPath) {
+        if (Test-Path -LiteralPath $TargetPath) {
             $bakPath = if ($KeepBackup) { "$TargetPath.bak" } else { $null }
             [System.IO.File]::Replace($tmpPath, $TargetPath, $bakPath, $true)
         } else {
             [System.IO.File]::Move($tmpPath, $TargetPath)
         }
     } catch {
-        if (Test-Path $tmpPath) {
-            Remove-Item -Force $tmpPath -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -Force -LiteralPath $tmpPath -ErrorAction SilentlyContinue
         }
         throw
     }
@@ -84,7 +84,13 @@ function Invoke-PhantomWinWorkerProbe {
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit($TimeoutMs)) {
-            try { $proc.Kill($true) } catch {}
+            try {
+                $proc.Kill($true)
+            } catch {
+                try { & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null } catch {}
+                try { $proc.Kill() } catch {}
+            }
+            try { [void]$proc.WaitForExit(3000) } catch {}
             throw "Candidate host --probe-worker timed out after ${TimeoutMs}ms."
         }
         $stdout = $stdoutTask.GetAwaiter().GetResult().Trim()

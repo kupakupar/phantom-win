@@ -84,6 +84,26 @@ internal sealed class UiaOperationRouter : IDisposable
     public Task<T> InvokePrimaryDirectAsync<T>(Func<IUIAutomation2, T> work) =>
         _primaryThread.InvokeAsync(work);
 
+    /// <summary>
+    /// 供安全关键的实时焦点密码探针使用：当主线程空闲时走主线程，若主线程正被慢窗口占用且逃生线程已就绪则改走逃生线程，
+    /// 降低主线程阻塞导致 A-4 焦点检测超时的概率。
+    /// </summary>
+    public Task<T> InvokePasswordProbeAsync<T>(Func<IUIAutomation2, T> work)
+    {
+        UiaThread selected = _primaryThread;
+        lock (_routeLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, typeof(UiaEngine));
+            bool primaryBusy = _primaryWindowOps.Count > 0 || _pendingPrimaryBg is not null || _executingPrimaryBg is not null;
+            if (primaryBusy && _escapeInitializer.TryGetReady(out UiaThread? escape) && escape is not null)
+            {
+                selected = escape;
+            }
+        }
+
+        return selected.InvokeAsync(work);
+    }
+
     public Task<T> InvokeForegroundForTargetAsync<T>(
         WindowIdentity target,
         Func<IUIAutomation2, UiaCachedResources, bool, T> work,
@@ -93,7 +113,7 @@ internal sealed class UiaOperationRouter : IDisposable
 
         lock (_routeLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, nameof(UiaEngine));
+            ObjectDisposedException.ThrowIf(_disposed, typeof(UiaEngine));
             ct.ThrowIfCancellationRequested();
 
             bool useEscape;
@@ -131,8 +151,14 @@ internal sealed class UiaOperationRouter : IDisposable
                 fgTokenId = ++_nextRouteTokenId;
             }
 
+            int slotReleased = 0;
             void ReleaseSlot()
             {
+                if (Interlocked.Exchange(ref slotReleased, 1) != 0)
+                {
+                    return;
+                }
+
                 lock (_routeLock)
                 {
                     if (useEscape)

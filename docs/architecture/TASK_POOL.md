@@ -46,7 +46,8 @@
   - 抽出独立深模块 `UiaOperationRouter.cs` 与 `UiaEngine.PointProbe.cs`，合并重复空 RuntimeId 匹配循环，全仓 `LegacyFileLineWaivers` 归零
 - [x] **T15（Batch 15）：精简 `Flow.cs`、统一浏览器路径探测 SSOT 并强化 18 项架构门禁**
   - 抽出 `PhantomWinMcpTools.Flow.Contracts.cs`（`Flow.cs` 1,419L → ~1,019L）；统一 `ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths()`；彻底删除 `LegacyFileLineWaivers`，全仓上限收紧至 1,350L，新增环境变量/JSON 选项/原始 P/Invoke 边界三项机器门禁
-- [/] **T16（Batch 16）：Wave 2 独立只读复审 + 缺陷闭环 + `gate.ps1 -Milestone All` 全量终验**
+- [x] **T16（Batch 16）：Wave 2 独立只读复审 + 缺陷闭环 + `gate.ps1 -Milestone All` 全量终验**
+  - 完成 Claude Opus 严格只读复审（归档 `docs/architecture/WAVE2_REVIEW.md`），零 P0，闭环全部 3 项 P1（逃生槽位幂等释放、`IsFocusedElementPassword` fail-closed + 繁忙路由、PS 5.1 超时进程树终止）与 9 项高价值 P2，并脱敏历史 JSON 中的本机绝对路径
 
 ## 待确认项（需产品/重大架构决策，不阻塞自主治理）
 

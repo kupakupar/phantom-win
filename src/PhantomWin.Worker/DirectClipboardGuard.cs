@@ -53,7 +53,11 @@ internal static class DirectClipboardGuard
     {
         if (hadText && originalText is not null)
         {
-            _ = TryWriteClipboardUnicodeText(originalText, excludeFromHistory: false);
+            if (!TryWriteClipboardUnicodeText(originalText, excludeFromHistory: false))
+            {
+                // 若原文本写回失败，尽力清空剪贴板防止刚粘贴的临时文本残留泄露。
+                _ = TryClearClipboard();
+            }
         }
         else if (!hadText)
         {
