@@ -785,6 +785,48 @@ public sealed class PolicyAndRegistryTests : IDisposable
         Assert.False(cache.TryGet(wref, currentGeneration: 1, new ElementRef(1, 1), out _, out _, expectedWorkerEpoch: 2, out _));
     }
 
+    [Fact]
+    public async Task PolicyEngine_BeginEvaluationBatch_ReusesSnapshotWithinScope_AndReloadsImmediatelyAfterDispose()
+    {
+        string policyPath = Path.Combine(_tempDir, "batch-policy.json");
+        DateTime fixedStamp = new(2026, 11, 26, 12, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(policyPath, """{"schemaVersion":"1.0","rules":[{"exeName":"AppA.exe","scope":"ReadWrite"}]}""");
+        File.SetLastWriteTimeUtc(policyPath, fixedStamp);
+
+        var engine = new PolicyEngine(policyPath);
+        Task<AuthorizationScope> detachedTask;
+        var batchDisposedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using (engine.BeginEvaluationBatch())
+        {
+            Assert.Equal(AuthorizationScope.ReadWrite, engine.GetScope(@"C:\AppA.exe", "AppA.exe", out _, out _, out _));
+
+            // 同长度、同时间戳覆写策略文件：当前批次内继续复用批次快照，嵌套批次同样零重读
+            File.WriteAllText(policyPath, """{"schemaVersion":"1.0","rules":[{"exeName":"AppB.exe","scope":"ReadWrite"}]}""");
+            File.SetLastWriteTimeUtc(policyPath, fixedStamp);
+
+            using (engine.BeginEvaluationBatch())
+            {
+                Assert.Equal(AuthorizationScope.ReadWrite, engine.GetScope(@"C:\AppA.exe", "AppA.exe", out _, out _, out _));
+                Assert.Equal(AuthorizationScope.Denied, engine.GetScope(@"C:\AppB.exe", "AppB.exe", out _, out _, out _));
+            }
+
+            // 派发后台任务模拟尾窗异步观察：批次释放后该任务不得沿用已过期快照
+            detachedTask = Task.Run(async () =>
+            {
+                await batchDisposedGate.Task;
+                return engine.GetScope(@"C:\AppB.exe", "AppB.exe", out _, out _, out _);
+            });
+        }
+
+        // 批次释放后立即触发严格内容哈希热重载
+        Assert.Equal(AuthorizationScope.Denied, engine.GetScope(@"C:\AppA.exe", "AppA.exe", out _, out _, out _));
+        Assert.Equal(AuthorizationScope.ReadWrite, engine.GetScope(@"C:\AppB.exe", "AppB.exe", out _, out _, out _));
+
+        batchDisposedGate.SetResult();
+        Assert.Equal(AuthorizationScope.ReadWrite, await detachedTask);
+    }
+
     private static EnumeratedWindow MakeWindow(
         long hwnd,
         int pid,

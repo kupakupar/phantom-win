@@ -381,6 +381,61 @@ public sealed class WindowsMediaOcrEngineTests
             engine.RecognizeDetailedAsync(new byte[16], 100, 100));
     }
 
+    [Fact]
+    public void FindMissedTextBands_SplitsHorizontalBlankGapsAndPrunesThinBorders()
+    {
+        const int width = 1440;
+        const int height = 160;
+        byte[] pixels = OffscreenBgraTextRenderer.Render(
+            width,
+            height,
+            [
+                new("LeftTag 10", 80, 64, FontHeightPx: 12),
+                new("RightTag 20", 1140, 64, FontHeightPx: 12)
+            ]);
+
+        // 在左右窗口边缘画 2px 垂直深色边框，验证不会被并入大跨度整行条带
+        for (int y = 50; y < 90; y++)
+        {
+            for (int bx = 0; bx < 2; bx++)
+            {
+                int leftOff = ((y * width) + bx) * 4;
+                pixels[leftOff] = 32; pixels[leftOff + 1] = 32; pixels[leftOff + 2] = 32;
+                int rightOff = ((y * width) + (width - 1 - bx)) * 4;
+                pixels[rightOff] = 32; pixels[rightOff + 1] = 32; pixels[rightOff + 2] = 32;
+            }
+        }
+
+        List<ImageBufferHelper.PixelRegion> bands = ImageBufferHelper.FindMissedTextBands(
+            pixels,
+            width,
+            height,
+            recognizedLines: [],
+            smallLineHeightThresholdPx: 22);
+
+        Assert.Equal(2, bands.Count);
+        Assert.All(bands, b => Assert.True(b.Width < 360, $"期望拆出紧凑 ROI，实际宽度={b.Width}"));
+        Assert.Contains(bands, b => b.X <= 80 && b.X + b.Width >= 140);
+        Assert.Contains(bands, b => b.X <= 1140 && b.X + b.Width >= 1200);
+
+        // 若左侧文本块已被 1x 识别覆盖，则仅保留右侧漏识块
+        var coveredLeft = new OcrLineHit(
+            Text: "LeftTag 10",
+            RawText: "LeftTag 10",
+            TopLeft: new FramePx(76, 62),
+            BottomRight: new FramePx(220, 82),
+            Words: []);
+        List<ImageBufferHelper.PixelRegion> remaining = ImageBufferHelper.FindMissedTextBands(
+            pixels,
+            width,
+            height,
+            recognizedLines: [coveredLeft],
+            smallLineHeightThresholdPx: 22);
+
+        Assert.Single(remaining);
+        Assert.True(remaining[0].X >= 1000 && remaining[0].Width < 360);
+    }
+
     private static string FindUnavailableWellFormedLanguageTag()
     {
         string[] candidates = ["qaa-Latn", "tlh-Piqd", "fr-FR", "de-DE", "ja-JP", "ko-KR", "ar-SA", "es-ES"];

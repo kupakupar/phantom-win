@@ -459,7 +459,8 @@ internal static unsafe class ImageBufferHelper
         (uint)value <= 255u ? (byte)value : (value < 0 ? (byte)0 : (byte)255);
 
     /// <summary>
-    /// 扫描图像水平高对比度边缘带，定位在 1x OCR 中被遗漏的小字号高密度文本区域（不依赖纯白背景假设）。
+    /// 扫描图像水平高对比度边缘带并按水平空白间隙切分为紧凑文本块，
+    /// 精准定位 1x OCR 漏识的小字号文本同时避免把整行空白/控件边框拼成超宽 2x ROI。
     /// </summary>
     internal static List<PixelRegion> FindMissedTextBands(
         ReadOnlySpan<byte> bgraPixels,
@@ -493,8 +494,6 @@ internal static unsafe class ImageBufferHelper
 
         int stride = width * 4;
         bool[] rowActive = new bool[height];
-        int[] rowMinX = new int[height];
-        int[] rowMaxX = new int[height];
 
         fixed (byte* srcPinned = bgraPixels)
         {
@@ -507,8 +506,6 @@ internal static unsafe class ImageBufferHelper
 
                 byte* row = srcPinned + ((long)y * stride);
                 int transitions = 0;
-                int minX = width;
-                int maxX = -1;
 
                 int prevB = row[0];
                 int prevG = row[1];
@@ -521,8 +518,6 @@ internal static unsafe class ImageBufferHelper
                     if (diff >= edgeThreshold)
                     {
                         transitions++;
-                        if (x < minX) minX = Math.Max(0, x - sampleStepX);
-                        if (x > maxX) maxX = x;
                     }
 
                     prevB = px[0];
@@ -530,91 +525,197 @@ internal static unsafe class ImageBufferHelper
                     prevR = px[2];
                 }
 
-                if (transitions >= minRowTransitions && maxX > minX)
+                if (transitions >= minRowTransitions)
                 {
                     rowActive[y] = true;
-                    rowMinX[y] = minX;
-                    rowMaxX[y] = maxX;
                 }
             }
-        }
 
-        // 将相邻活跃行聚类成条带（允许 <= 4px 垂直行间断裂）
-        var bands = new List<PixelRegion>();
-        int bandStart = -1;
-        int bandEnd = -1;
-        int gap = 0;
-        int bandMinX = width;
-        int bandMaxX = 0;
-
-        for (int y = 0; y < height; y++)
-        {
-            if (rowActive[y])
+            // 将相邻活跃行聚类成垂直条带（允许 <= 4px 垂直行间断裂），再对每条带做水平列投影拆出紧凑文本块
+            int colCount = (width + sampleStepX - 1) / sampleStepX;
+            int[] colTransitions = ArrayPool<int>.Shared.Rent(colCount);
+            try
             {
-                if (bandStart < 0)
+                var bands = new List<PixelRegion>();
+                int bandStart = -1;
+                int bandEnd = -1;
+                int gap = 0;
+
+                for (int y = 0; y < height; y++)
                 {
-                    bandStart = y;
-                    bandMinX = rowMinX[y];
-                    bandMaxX = rowMaxX[y];
-                }
-                else
-                {
-                    bandMinX = Math.Min(bandMinX, rowMinX[y]);
-                    bandMaxX = Math.Max(bandMaxX, rowMaxX[y]);
+                    if (rowActive[y])
+                    {
+                        if (bandStart < 0)
+                        {
+                            bandStart = y;
+                        }
+
+                        bandEnd = y + 1;
+                        gap = 0;
+                    }
+                    else if (bandStart >= 0)
+                    {
+                        gap++;
+                        if (gap > 4)
+                        {
+                            EmitCompactSegmentsInBand(
+                                bands,
+                                srcPinned,
+                                stride,
+                                width,
+                                height,
+                                bandStart,
+                                bandEnd,
+                                colTransitions,
+                                colCount,
+                                recognizedLines,
+                                smallLineHeightThresholdPx);
+                            bandStart = -1;
+                        }
+                    }
                 }
 
-                bandEnd = y + 1;
-                gap = 0;
+                if (bandStart >= 0)
+                {
+                    EmitCompactSegmentsInBand(
+                        bands,
+                        srcPinned,
+                        stride,
+                        width,
+                        height,
+                        bandStart,
+                        bandEnd,
+                        colTransitions,
+                        colCount,
+                        recognizedLines,
+                        smallLineHeightThresholdPx);
+                }
+
+                return bands;
             }
-            else if (bandStart >= 0)
+            finally
             {
-                gap++;
-                if (gap > 4)
-                {
-                    TryEmitBand(bands, bandStart, bandEnd, bandMinX, bandMaxX, width, height, recognizedLines, smallLineHeightThresholdPx);
-                    bandStart = -1;
-                }
+                ArrayPool<int>.Shared.Return(colTransitions);
             }
         }
-
-        if (bandStart >= 0)
-        {
-            TryEmitBand(bands, bandStart, bandEnd, bandMinX, bandMaxX, width, height, recognizedLines, smallLineHeightThresholdPx);
-        }
-
-        return bands;
     }
 
-    private static void TryEmitBand(
+    private static void EmitCompactSegmentsInBand(
         List<PixelRegion> bands,
-        int startY,
-        int endY,
-        int minX,
-        int maxX,
+        byte* srcPinned,
+        int stride,
         int width,
         int height,
+        int startY,
+        int endY,
+        int[] colTransitions,
+        int colCount,
         IReadOnlyList<OcrLineHit> recognizedLines,
         int smallLineHeightThresholdPx)
     {
+        const int edgeThreshold = 42;
+        const int sampleStepX = 2;
+        const int maxHorizontalGapCols = 24; // 24 * 2 = 48px：超过 48px 的纯空白间隔拆为独立紧致 ROI
+
         int rawHeight = endY - startY;
         if (rawHeight < 4 || rawHeight > smallLineHeightThresholdPx + 10)
         {
             return;
         }
 
-        // 如果该条带已完全被某条已识别的小行覆盖，交由小行放大逻辑统一处理，避免重复识别。
+        Array.Clear(colTransitions, 0, colCount);
+
+        for (int y = startY; y < endY; y++)
+        {
+            byte* row = srcPinned + ((long)y * stride);
+            int prevB = row[0];
+            int prevG = row[1];
+            int prevR = row[2];
+
+            for (int c = 1, x = sampleStepX; x < width; c++, x += sampleStepX)
+            {
+                byte* px = row + (x * 4);
+                int diff = Math.Abs(px[0] - prevB) + Math.Abs(px[1] - prevG) + Math.Abs(px[2] - prevR);
+                if (diff >= edgeThreshold)
+                {
+                    colTransitions[c]++;
+                }
+
+                prevB = px[0];
+                prevG = px[1];
+                prevR = px[2];
+            }
+        }
+
+        int segStartCol = -1;
+        int segEndCol = -1;
+        int segTransitions = 0;
+        int zeroGap = 0;
+
+        for (int c = 0; c < colCount; c++)
+        {
+            int t = colTransitions[c];
+            if (t > 0)
+            {
+                if (segStartCol < 0)
+                {
+                    segStartCol = c;
+                    segTransitions = 0;
+                }
+
+                segEndCol = c;
+                segTransitions += t;
+                zeroGap = 0;
+            }
+            else if (segStartCol >= 0)
+            {
+                zeroGap++;
+                if (zeroGap > maxHorizontalGapCols)
+                {
+                    TryEmitSegment(bands, startY, endY, segStartCol * sampleStepX, (segEndCol + 1) * sampleStepX, segTransitions, width, height, recognizedLines);
+                    segStartCol = -1;
+                }
+            }
+        }
+
+        if (segStartCol >= 0)
+        {
+            TryEmitSegment(bands, startY, endY, segStartCol * sampleStepX, (segEndCol + 1) * sampleStepX, segTransitions, width, height, recognizedLines);
+        }
+    }
+
+    private static void TryEmitSegment(
+        List<PixelRegion> bands,
+        int startY,
+        int endY,
+        int minX,
+        int maxX,
+        int totalTransitions,
+        int width,
+        int height,
+        IReadOnlyList<OcrLineHit> recognizedLines)
+    {
+        int rawHeight = endY - startY;
+        int segWidth = maxX - minX;
+        // 过滤孤立 1~4px 垂直控件边框/滚动条噪声，同时保留任意短词/按钮（>= 6px 宽且至少 6 次笔画跳变）
+        if (segWidth < 6 || totalTransitions < 6)
+        {
+            return;
+        }
+
+        // 若该紧凑文本块已被某条已识别行覆盖，则跳过（已识别小行将由小行放大分支精确处理，避免重复识别）
         int midY = (startY + endY) / 2;
         foreach (OcrLineHit line in recognizedLines)
         {
-            if (midY >= line.TopLeft.Y && midY <= line.BottomRight.Y &&
-                minX >= line.TopLeft.X - 8 && maxX <= line.BottomRight.X + 8)
+            if (midY >= line.TopLeft.Y - 2 && midY <= line.BottomRight.Y + 2 &&
+                minX >= line.TopLeft.X - 10 && maxX <= line.BottomRight.X + 10)
             {
                 return;
             }
         }
 
-        int padX = 20;
-        int padY = Math.Max(10, rawHeight / 2);
+        int padX = 16;
+        int padY = Math.Max(8, rawHeight / 2);
         int left = Math.Max(0, minX - padX);
         int top = Math.Max(0, startY - padY);
         int right = Math.Min(width, maxX + padX);

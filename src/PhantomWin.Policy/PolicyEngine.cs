@@ -72,12 +72,60 @@ public sealed class PolicyEngine : IPolicyEngine
     private DateTime _cachedCreationUtc = DateTime.MinValue;
     private DateTime _cachedLastWriteUtc = DateTime.MinValue;
     private long _cachedLength = -1;
-    private string? _cachedContentHash;
+    private bool _hasCachedContentHash;
+    private readonly byte[] _cachedContentHash = new byte[32];
+    private byte[]? _readScratchBuffer;
     private CompiledPolicyState _cachedState = CompiledPolicyState.StrictEmpty;
+    private readonly AsyncLocal<BatchHolder?> _activeBatch = new();
 
     public PolicyEngine(string? policyFilePath = null)
     {
         _policyFilePath = ResolvePolicyPath(policyFilePath);
+    }
+
+    /// <summary>
+    /// 在单次请求或批量窗口枚举热路径开始时刷新一次策略快照并在当前异步调用作用域内复用，
+    /// 将单次 <c>list_windows</c>/<c>act</c> 内 10~40 次重复磁盘读盘与 SHA-256 压缩为 1 次；
+    /// 作用域释放后即失效，不会泄露到后台尾窗任务，也不干扰并发请求或单次直调热重载语义。
+    /// </summary>
+    public IDisposable BeginEvaluationBatch()
+    {
+        BatchHolder? previous = _activeBatch.Value;
+        if (previous is not null && previous.IsActive)
+        {
+            return NoopDisposable.Instance;
+        }
+
+        CompiledPolicyState snapshot = RefreshActiveState();
+        var holder = new BatchHolder(snapshot);
+        _activeBatch.Value = holder;
+        return new PolicyEvaluationBatchScope(this, holder, previous);
+    }
+
+    private sealed class BatchHolder(CompiledPolicyState state)
+    {
+        public CompiledPolicyState State { get; } = state;
+        public volatile bool IsActive = true;
+    }
+
+    private sealed class NoopDisposable : IDisposable
+    {
+        public static readonly NoopDisposable Instance = new();
+        public void Dispose() { }
+    }
+
+    private sealed class PolicyEvaluationBatchScope(PolicyEngine owner, BatchHolder holder, BatchHolder? previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                holder.IsActive = false;
+                owner._activeBatch.Value = previous;
+            }
+        }
     }
 
     public string PolicyFilePath => _policyFilePath;
@@ -335,6 +383,17 @@ public sealed class PolicyEngine : IPolicyEngine
 
     private CompiledPolicyState GetActiveStateWithHotReload()
     {
+        BatchHolder? holder = _activeBatch.Value;
+        if (holder is not null && holder.IsActive)
+        {
+            return holder.State;
+        }
+
+        return RefreshActiveState();
+    }
+
+    private CompiledPolicyState RefreshActiveState()
+    {
         lock (_reloadLock)
         {
             var fileInfo = new FileInfo(_policyFilePath);
@@ -355,24 +414,46 @@ public sealed class PolicyEngine : IPolicyEngine
                 _cachedCreationUtc = DateTime.MinValue;
                 _cachedLastWriteUtc = DateTime.MinValue;
                 _cachedLength = -1;
-                _cachedContentHash = null;
+                _hasCachedContentHash = false;
                 _cachedState = CompiledPolicyState.StrictEmpty;
                 return _cachedState;
             }
 
+            bool metadataUnchanged =
+                _hasLoadedOnce &&
+                _cachedFileExists &&
+                creationUtc == _cachedCreationUtc &&
+                lastWriteUtc == _cachedLastWriteUtc &&
+                length == _cachedLength;
+
             if (length <= 64 * 1024)
             {
-                byte[]? bytes = TryReadPolicyBytes(_policyFilePath);
-                string? contentHash = bytes is not null
-                    ? Convert.ToHexStringLower(SHA256.HashData(bytes))
-                    : null;
+                int bytesRead = TryReadPolicyBytesLocked(_policyFilePath, (int)Math.Max(0, length));
+                if (bytesRead >= 0)
+                {
+                    ReadOnlySpan<byte> payload = _readScratchBuffer.AsSpan(0, bytesRead);
+                    Span<byte> currentHash = stackalloc byte[32];
+                    SHA256.HashData(payload, currentHash);
 
-                if (_hasLoadedOnce &&
-                    _cachedFileExists &&
-                    creationUtc == _cachedCreationUtc &&
-                    lastWriteUtc == _cachedLastWriteUtc &&
-                    length == _cachedLength &&
-                    string.Equals(contentHash, _cachedContentHash, StringComparison.Ordinal))
+                    if (metadataUnchanged &&
+                        _hasCachedContentHash &&
+                        currentHash.SequenceEqual(_cachedContentHash))
+                    {
+                        return _cachedState;
+                    }
+
+                    _hasLoadedOnce = true;
+                    _cachedFileExists = true;
+                    _cachedCreationUtc = creationUtc;
+                    _cachedLastWriteUtc = lastWriteUtc;
+                    _cachedLength = length;
+                    currentHash.CopyTo(_cachedContentHash);
+                    _hasCachedContentHash = true;
+                    _cachedState = ParsePolicyState(payload);
+                    return _cachedState;
+                }
+
+                if (metadataUnchanged && !_hasCachedContentHash)
                 {
                     return _cachedState;
                 }
@@ -382,16 +463,12 @@ public sealed class PolicyEngine : IPolicyEngine
                 _cachedCreationUtc = creationUtc;
                 _cachedLastWriteUtc = lastWriteUtc;
                 _cachedLength = length;
-                _cachedContentHash = contentHash;
-                _cachedState = bytes is not null ? ParsePolicyState(bytes) : CompiledPolicyState.StrictEmpty;
+                _hasCachedContentHash = false;
+                _cachedState = CompiledPolicyState.StrictEmpty;
                 return _cachedState;
             }
 
-            if (_hasLoadedOnce &&
-                _cachedFileExists &&
-                creationUtc == _cachedCreationUtc &&
-                lastWriteUtc == _cachedLastWriteUtc &&
-                length == _cachedLength)
+            if (metadataUnchanged)
             {
                 return _cachedState;
             }
@@ -401,13 +478,13 @@ public sealed class PolicyEngine : IPolicyEngine
             _cachedCreationUtc = creationUtc;
             _cachedLastWriteUtc = lastWriteUtc;
             _cachedLength = length;
-            _cachedContentHash = null;
+            _hasCachedContentHash = false;
             _cachedState = LoadPolicyState(_policyFilePath);
             return _cachedState;
         }
     }
 
-    private static byte[]? TryReadPolicyBytes(string filePath)
+    private int TryReadPolicyBytesLocked(string filePath, int expectedLength)
     {
         try
         {
@@ -416,13 +493,35 @@ public sealed class PolicyEngine : IPolicyEngine
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
-            using var ms = new MemoryStream(stream.Length > 0 && stream.Length <= 65536 ? (int)stream.Length : 0);
-            stream.CopyTo(ms);
-            return ms.ToArray();
+            long streamLen = stream.Length;
+            if (streamLen > 64 * 1024)
+            {
+                return -1;
+            }
+
+            int capacity = Math.Max(Math.Max(expectedLength, (int)streamLen), 256);
+            if (_readScratchBuffer is null || _readScratchBuffer.Length < capacity)
+            {
+                _readScratchBuffer = new byte[Math.Min(65536, Math.Max(capacity, 4096))];
+            }
+
+            int total = 0;
+            while (total < _readScratchBuffer.Length)
+            {
+                int n = stream.Read(_readScratchBuffer, total, _readScratchBuffer.Length - total);
+                if (n <= 0)
+                {
+                    break;
+                }
+
+                total += n;
+            }
+
+            return total;
         }
         catch
         {
-            return null;
+            return -1;
         }
     }
 

@@ -130,6 +130,7 @@ public sealed partial class PhantomWinMcpTools
         CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
+        using IDisposable policyBatch = _policy.BeginEvaluationBatch();
         string opId = NextOperationId("act");
         WindowRef? parsedWindowRef = string.IsNullOrWhiteSpace(windowRef) ? null : new WindowRef(windowRef.Trim());
 

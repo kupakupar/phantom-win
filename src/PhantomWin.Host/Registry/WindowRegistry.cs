@@ -5,6 +5,7 @@ using PhantomWin.Contracts.Identity;
 using PhantomWin.Contracts.Interfaces;
 using PhantomWin.Contracts.Operations;
 using PhantomWin.Core.Identity;
+using PhantomWin.Policy;
 
 namespace PhantomWin.Host.Registry;
 
@@ -269,6 +270,8 @@ public sealed class WindowRegistry : IWindowRegistry
     {
         ArgumentNullException.ThrowIfNull(policy);
 
+        using IDisposable? policyBatch = (policy as PolicyEngine)?.BeginEvaluationBatch();
+
         IReadOnlyList<EnumeratedWindow> liveWindows = _useDefaultEnumerator && !includeUnauthorized
             ? WindowEnumerator.EnumerateVisibleOrManagedWindows(
                 _hostEpoch,
@@ -420,6 +423,8 @@ public sealed class WindowRegistry : IWindowRegistry
         {
             return [];
         }
+
+        using IDisposable? policyBatch = (policy as PolicyEngine)?.BeginEvaluationBatch();
 
         IReadOnlyList<EnumeratedWindow> candidates = _useDefaultEnumerator
             ? WindowEnumerator.EnumerateVisibleOrManagedWindows(
@@ -620,6 +625,8 @@ public sealed class WindowRegistry : IWindowRegistry
             ? _isManagedBrowserPredicate(identity.Hwnd, effectivePid)
             : snapshot.IsManagedBrowser;
 
+        using IDisposable? policyBatch = (policy as PolicyEngine)?.BeginEvaluationBatch();
+
         bool hardBlacklisted = policy.IsHardBlacklisted(
             snapshot.ExeName,
             snapshot.ClassName,
@@ -708,6 +715,8 @@ public sealed class WindowRegistry : IWindowRegistry
         bool isManagedBrowser = _isManagedBrowserPredicate is not null
             ? _isManagedBrowserPredicate(snapshot.Identity.Hwnd, effectiveProfilePid)
             : snapshot.IsManagedBrowser;
+
+        using IDisposable? policyBatch = (policy as PolicyEngine)?.BeginEvaluationBatch();
 
         bool hardBlacklisted = policy.IsHardBlacklisted(
             snapshot.ExeName,

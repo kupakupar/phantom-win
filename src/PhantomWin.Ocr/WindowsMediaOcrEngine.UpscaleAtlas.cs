@@ -24,21 +24,13 @@ public sealed partial class WindowsMediaOcrEngine
         }
         else
         {
-            // 1. 对 1x 已识别但高度偏小的行做 2x 局部重识以提升准确率与字符完整性
+            // 1. 对 1x 已识别但高度偏小的行做 2x 局部重识以提升准确率与字符完整性；
+            //    对同行跨大段空白（> 64px）的双列/多控件宽行按词聚类拆分为紧致 ROI，避免 2x 超限退化或拖宽合图。
             foreach (OcrLineHit line in initialLines)
             {
                 if (line.Height > 0 && line.Height < _options.SmallLineHeightThresholdPx)
                 {
-                    int padX = 16;
-                    int padY = Math.Max(8, line.Height / 2);
-                    int left = Math.Max(0, line.TopLeft.X - padX);
-                    int top = Math.Max(0, line.TopLeft.Y - padY);
-                    int right = Math.Min(fullWidth, line.BottomRight.X + padX);
-                    int bottom = Math.Min(fullHeight, line.BottomRight.Y + padY);
-                    if (right > left && bottom > top)
-                    {
-                        candidateRegions.Add((new ImageBufferHelper.PixelRegion(left, top, right - left, bottom - top), true));
-                    }
+                    AddCompactSmallLineRegions(candidateRegions, line, fullWidth, fullHeight);
                 }
             }
 
@@ -468,6 +460,96 @@ public sealed partial class WindowsMediaOcrEngine
         }
 
         return words;
+    }
+
+    private static void AddCompactSmallLineRegions(
+        List<(ImageBufferHelper.PixelRegion Region, bool FromInitialLine)> target,
+        OcrLineHit line,
+        int fullWidth,
+        int fullHeight)
+    {
+        const int padX = 16;
+        const int maxWordGapPx = 64;
+
+        if (line.Words is null || line.Words.Count <= 1)
+        {
+            int padY = Math.Max(8, line.Height / 2);
+            int left = Math.Max(0, line.TopLeft.X - padX);
+            int top = Math.Max(0, line.TopLeft.Y - padY);
+            int right = Math.Min(fullWidth, line.BottomRight.X + padX);
+            int bottom = Math.Min(fullHeight, line.BottomRight.Y + padY);
+            if (right > left && bottom > top)
+            {
+                target.Add((new ImageBufferHelper.PixelRegion(left, top, right - left, bottom - top), true));
+            }
+
+            return;
+        }
+
+        // Words 已按行内从左到右排列；防御性确保有序后再按 > 64px 空白拆分
+        var sortedWords = new List<OcrWordHit>(line.Words.Count);
+        foreach (OcrWordHit w in line.Words)
+        {
+            if (w.Width > 0 && w.Height > 0)
+            {
+                sortedWords.Add(w);
+            }
+        }
+
+        if (sortedWords.Count == 0)
+        {
+            return;
+        }
+
+        sortedWords.Sort(static (a, b) => a.TopLeft.X.CompareTo(b.TopLeft.X));
+
+        int cLeft = sortedWords[0].TopLeft.X;
+        int cTop = sortedWords[0].TopLeft.Y;
+        int cRight = sortedWords[0].BottomRight.X;
+        int cBottom = sortedWords[0].BottomRight.Y;
+
+        for (int i = 1; i < sortedWords.Count; i++)
+        {
+            OcrWordHit w = sortedWords[i];
+            if (w.TopLeft.X - cRight > maxWordGapPx)
+            {
+                EmitPaddedSmallCluster(target, cLeft, cTop, cRight, cBottom, padX, fullWidth, fullHeight);
+                cLeft = w.TopLeft.X;
+                cTop = w.TopLeft.Y;
+                cRight = w.BottomRight.X;
+                cBottom = w.BottomRight.Y;
+            }
+            else
+            {
+                if (w.TopLeft.Y < cTop) cTop = w.TopLeft.Y;
+                if (w.BottomRight.X > cRight) cRight = w.BottomRight.X;
+                if (w.BottomRight.Y > cBottom) cBottom = w.BottomRight.Y;
+            }
+        }
+
+        EmitPaddedSmallCluster(target, cLeft, cTop, cRight, cBottom, padX, fullWidth, fullHeight);
+    }
+
+    private static void EmitPaddedSmallCluster(
+        List<(ImageBufferHelper.PixelRegion Region, bool FromInitialLine)> target,
+        int cLeft,
+        int cTop,
+        int cRight,
+        int cBottom,
+        int padX,
+        int fullWidth,
+        int fullHeight)
+    {
+        int height = Math.Max(1, cBottom - cTop);
+        int padY = Math.Max(8, height / 2);
+        int left = Math.Max(0, cLeft - padX);
+        int top = Math.Max(0, cTop - padY);
+        int right = Math.Min(fullWidth, cRight + padX);
+        int bottom = Math.Min(fullHeight, cBottom + padY);
+        if (right > left && bottom > top)
+        {
+            target.Add((new ImageBufferHelper.PixelRegion(left, top, right - left, bottom - top), true));
+        }
     }
 
     private static List<(ImageBufferHelper.PixelRegion Region, bool FromInitialLine)> MergeOverlappingRegionsWithSource(
