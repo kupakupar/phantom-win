@@ -20,10 +20,7 @@ public sealed class ArchitectureTests
     /// <summary>
     /// 尚未进入二期拆分的遗留底层核心文件棘轮上限（只允许缩减，严禁继续膨胀）。
     /// </summary>
-    private static readonly Dictionary<string, int> LegacyFileLineWaivers = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["PhantomWin.Uia/UiaEngine.cs"] = 1610
-    };
+    private static readonly Dictionary<string, int> LegacyFileLineWaivers = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly Dictionary<string, int> StrictEntrypointLineCeilings = new(StringComparer.OrdinalIgnoreCase)
     {
