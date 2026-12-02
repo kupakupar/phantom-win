@@ -243,7 +243,7 @@ public sealed class WgcCaptureEngine : ICaptureEngine, IDisposable
                 latestGeometryVersion: geometry.GeometryVersion);
         }
 
-        string frameHash = PngFrameEncoder.ComputeFrameHash(readback.BgraPixels);
+        string frameHash = readback.PrecomputedFrameHash ?? PngFrameEncoder.ComputeFrameHash(readback.BgraPixels);
 
         return new CapturedBgraFrame(
             Geometry: geometry,

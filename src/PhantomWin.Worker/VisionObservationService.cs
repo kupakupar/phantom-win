@@ -78,44 +78,67 @@ internal static class VisionObservationService
 
         bgraDeltaCache.Store(bgra.FrameHash, bgra.Width, bgra.Height, bgra.BgraPixels);
 
-        byte[] pixelsToEncode = bgra.BgraPixels;
         int encodeW = bgra.Width;
         int encodeH = bgra.Height;
         double imageScale = 1.0;
+        string? encodedPng = null;
 
-        if (payload.RoiCropInFrame is { IsEmpty: false } roi)
+        var pngCacheKey = new EncodedPngCacheKey(
+            bgra.FrameHash,
+            payload.MaxImageEdge,
+            bgra.Geometry.MonitorDpi,
+            payload.RoiCropInFrame is { IsEmpty: false } r ? r : null);
+
+        if (payload.EncodeImage &&
+            bgraDeltaCache.TryGetEncodedPng(pngCacheKey, out CachedEncodedPng? cachedPng) &&
+            cachedPng is not null)
         {
-            (pixelsToEncode, _, _, encodeW, encodeH) = ImageProcessor.CropBgra(
-                pixelsToEncode,
-                encodeW,
-                encodeH,
-                roi.Left,
-                roi.Top,
-                roi.Width,
-                roi.Height);
+            encodedPng = cachedPng.Base64Png;
+            encodeW = cachedPng.Width;
+            encodeH = cachedPng.Height;
+            imageScale = cachedPng.Scale;
         }
-
-        if (payload.MaxImageEdge > 0)
+        else
         {
-            ScaledBgraImage scaled = ImageProcessor.DownscaleBgra(
-                pixelsToEncode,
-                encodeW,
-                encodeH,
-                payload.MaxImageEdge);
-            pixelsToEncode = scaled.BgraPixels;
-            encodeW = scaled.Width;
-            encodeH = scaled.Height;
-            imageScale = scaled.Scale;
-        }
+            byte[] pixelsToEncode = bgra.BgraPixels;
+            if (payload.RoiCropInFrame is { IsEmpty: false } roi)
+            {
+                (pixelsToEncode, _, _, encodeW, encodeH) = ImageProcessor.CropBgra(
+                    pixelsToEncode,
+                    encodeW,
+                    encodeH,
+                    roi.Left,
+                    roi.Top,
+                    roi.Width,
+                    roi.Height);
+            }
 
-        string? encodedPng = payload.EncodeImage
-            ? await ImageProcessor.EncodePngBase64Async(
-                pixelsToEncode,
-                encodeW,
-                encodeH,
-                bgra.Geometry.MonitorDpi,
-                ct).ConfigureAwait(false)
-            : null;
+            if (payload.MaxImageEdge > 0)
+            {
+                ScaledBgraImage scaled = ImageProcessor.DownscaleBgra(
+                    pixelsToEncode,
+                    encodeW,
+                    encodeH,
+                    payload.MaxImageEdge);
+                pixelsToEncode = scaled.BgraPixels;
+                encodeW = scaled.Width;
+                encodeH = scaled.Height;
+                imageScale = scaled.Scale;
+            }
+
+            if (payload.EncodeImage)
+            {
+                encodedPng = await ImageProcessor.EncodePngBase64Async(
+                    pixelsToEncode,
+                    encodeW,
+                    encodeH,
+                    bgra.Geometry.MonitorDpi,
+                    ct).ConfigureAwait(false);
+                bgraDeltaCache.StoreEncodedPng(
+                    pngCacheKey,
+                    new CachedEncodedPng(encodedPng, encodeW, encodeH, imageScale));
+            }
+        }
 
         if (deltaReport is not null)
         {
@@ -149,7 +172,8 @@ internal static class VisionObservationService
         UiaEngine uiaEngine,
         OcrToElementMapper ocrMapper,
         CancellationToken ct,
-        Func<CapturedBgraFrame, OcrInputState, CancellationToken, Task<OcrRecognitionResult>>? recognizeOverride = null)
+        Func<CapturedBgraFrame, OcrInputState, CancellationToken, Task<OcrRecognitionResult>>? recognizeOverride = null,
+        WorkerBgraDeltaCache? bgraDeltaCache = null)
     {
         ArgumentNullException.ThrowIfNull(payload);
         if (payload.Target is null)
@@ -443,20 +467,37 @@ internal static class VisionObservationService
         // 仅在 hybrid 模式显式开启 includeImage=true 时编码缩放后的轻量截图。
         if (payload.IncludeImage)
         {
-            ScaledBgraImage scaled = ImageProcessor.DownscaleBgra(
-                bgra.BgraPixels,
-                bgra.Width,
-                bgra.Height,
-                payload.MaxImageEdge > 0 ? payload.MaxImageEdge : 1280);
-            optionalEncodedPng = await ImageProcessor.EncodePngBase64Async(
-                scaled.BgraPixels,
-                scaled.Width,
-                scaled.Height,
-                bgra.Geometry.MonitorDpi,
-                ct).ConfigureAwait(false);
-            outImageW = scaled.Width;
-            outImageH = scaled.Height;
-            outImageScale = scaled.Scale;
+            int effectiveEdge = payload.MaxImageEdge > 0 ? payload.MaxImageEdge : 1280;
+            var pngKey = new EncodedPngCacheKey(bgra.FrameHash, effectiveEdge, bgra.Geometry.MonitorDpi, null);
+            if (bgraDeltaCache is not null &&
+                bgraDeltaCache.TryGetEncodedPng(pngKey, out CachedEncodedPng? cachedHybridPng) &&
+                cachedHybridPng is not null)
+            {
+                optionalEncodedPng = cachedHybridPng.Base64Png;
+                outImageW = cachedHybridPng.Width;
+                outImageH = cachedHybridPng.Height;
+                outImageScale = cachedHybridPng.Scale;
+            }
+            else
+            {
+                ScaledBgraImage scaled = ImageProcessor.DownscaleBgra(
+                    bgra.BgraPixels,
+                    bgra.Width,
+                    bgra.Height,
+                    effectiveEdge);
+                optionalEncodedPng = await ImageProcessor.EncodePngBase64Async(
+                    scaled.BgraPixels,
+                    scaled.Width,
+                    scaled.Height,
+                    bgra.Geometry.MonitorDpi,
+                    ct).ConfigureAwait(false);
+                outImageW = scaled.Width;
+                outImageH = scaled.Height;
+                outImageScale = scaled.Scale;
+                bgraDeltaCache?.StoreEncodedPng(
+                    pngKey,
+                    new CachedEncodedPng(optionalEncodedPng, outImageW, outImageH, outImageScale));
+            }
         }
 
         return new RunOcrResult(

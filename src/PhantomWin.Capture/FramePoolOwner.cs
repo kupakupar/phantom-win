@@ -30,7 +30,8 @@ internal readonly record struct FrameReadbackData(
     bool DirtyRegionsSupported,
     int DirtyRegionsCount,
     bool HasNonEmptyDirtyRegion,
-    TimeSpan TimeSinceLastFrame);
+    TimeSpan TimeSinceLastFrame,
+    string? PrecomputedFrameHash = null);
 
 /// <summary>
 /// 单个 HWND 对应的 WGC 帧池与会话所有者：
@@ -104,6 +105,10 @@ internal sealed class FramePoolOwner : IWgcCaptureSession
     private long _lastFrameArrivalTimestamp;
     private int _lastDirtyRegionCount;
     private bool _lastHasNonEmptyDirtyRegion;
+    private long _cachedReadbackSequence = -1;
+    private (int SrcX, int SrcY, int Width, int Height) _cachedReadbackCrop;
+    private byte[]? _cachedReadbackPixels;
+    private string? _cachedReadbackHash;
     private Exception? _asyncCaptureError;
     private int _disposed;
 
@@ -413,7 +418,28 @@ internal sealed class FramePoolOwner : IWgcCaptureSession
                     _latestTextureSize.Height,
                     cropRegion);
 
-                byte[] pixels = ReadCropFromLatestTextureLocked(crop.SourceX, crop.SourceY, crop.Width, crop.Height);
+                var cropKey = (crop.SourceX, crop.SourceY, crop.Width, crop.Height);
+                byte[] pixels;
+                string frameHash;
+                if (!newFrameArrived &&
+                    _cachedReadbackSequence == _frameSequence &&
+                    _cachedReadbackPixels is not null &&
+                    _cachedReadbackHash is not null &&
+                    _cachedReadbackCrop == cropKey)
+                {
+                    // 静态画面（帧序号与裁剪区均未变化）：零 GPU Staging 读回、零大数组分配、零 SHA-256 重算
+                    pixels = _cachedReadbackPixels;
+                    frameHash = _cachedReadbackHash;
+                }
+                else
+                {
+                    pixels = ReadCropFromLatestTextureLocked(crop.SourceX, crop.SourceY, crop.Width, crop.Height);
+                    frameHash = PngFrameEncoder.ComputeFrameHash(pixels);
+                    _cachedReadbackSequence = _frameSequence;
+                    _cachedReadbackCrop = cropKey;
+                    _cachedReadbackPixels = pixels;
+                    _cachedReadbackHash = frameHash;
+                }
 
                 _lastReturnedSequence = _frameSequence;
                 _lastCapturedExtBoundsSize = new PixelSize(extBounds.Width, extBounds.Height);
@@ -431,7 +457,8 @@ internal sealed class FramePoolOwner : IWgcCaptureSession
                     DirtyRegionsSupported: IsDirtyRegionModePresent && IsFrameDirtyRegionsPresent,
                     DirtyRegionsCount: dirtyCount,
                     HasNonEmptyDirtyRegion: hasNonEmptyDirty,
-                    TimeSinceLastFrame: sinceLastFrame);
+                    TimeSinceLastFrame: sinceLastFrame,
+                    PrecomputedFrameHash: frameHash);
             }
         }
         finally
@@ -575,6 +602,9 @@ internal sealed class FramePoolOwner : IWgcCaptureSession
             _hasReceivedFirstFrame = true;
             _latestFrameSize = contentSize;
             _frameSequence++;
+            _cachedReadbackSequence = -1;
+            _cachedReadbackPixels = null;
+            _cachedReadbackHash = null;
             _lastFrameArrivalTimestamp = _timeProvider.GetTimestamp();
             _lastDirtyRegionCount = accumulatedDirtyCount;
             _lastHasNonEmptyDirtyRegion = isFirstFrame || accumulatedNonEmptyDirty || !IsFrameDirtyRegionsPresent;
@@ -1142,6 +1172,9 @@ internal sealed class FramePoolOwner : IWgcCaptureSession
             _firstFrameTcs.TrySetCanceled();
             _nextFrameTcs?.TrySetCanceled();
             _nextFrameTcs = null;
+            _cachedReadbackSequence = -1;
+            _cachedReadbackPixels = null;
+            _cachedReadbackHash = null;
 
             lock (_deviceHost.SyncRoot)
             {

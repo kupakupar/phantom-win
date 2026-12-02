@@ -30,17 +30,18 @@ public static class FrameCodec
                 $"IPC frame length {payload.Length} exceeds valid bounds (1..{MaxFrameBytes}).");
         }
 
-        byte[] header = ArrayPool<byte>.Shared.Rent(HeaderSize);
+        int totalLen = HeaderSize + payload.Length;
+        byte[] frameBuf = ArrayPool<byte>.Shared.Rent(totalLen);
         try
         {
-            BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(0, HeaderSize), payload.Length);
-            await stream.WriteAsync(header.AsMemory(0, HeaderSize), ct).ConfigureAwait(false);
-            await stream.WriteAsync(payload.AsMemory(), ct).ConfigureAwait(false);
+            BinaryPrimitives.WriteInt32LittleEndian(frameBuf.AsSpan(0, HeaderSize), payload.Length);
+            payload.AsSpan().CopyTo(frameBuf.AsSpan(HeaderSize, payload.Length));
+            await stream.WriteAsync(frameBuf.AsMemory(0, totalLen), ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(header);
+            ArrayPool<byte>.Shared.Return(frameBuf);
         }
     }
 

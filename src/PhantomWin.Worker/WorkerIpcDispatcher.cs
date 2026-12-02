@@ -179,7 +179,8 @@ internal static class WorkerIpcDispatcher
                         ocrEngine,
                         uiaEngine,
                         ocrMapper,
-                        ct).ConfigureAwait(false);
+                        ct,
+                        bgraDeltaCache: bgraDeltaCache).ConfigureAwait(false);
 
                     return CreateBoundedSuccessResponse(
                         request.RequestId,
@@ -257,19 +258,25 @@ internal static class WorkerIpcDispatcher
     {
         string resultJson = FrameCodec.SerializePayload(payload, jsonTypeInfo);
         var candidate = new IpcResponse(requestId, true, ErrorCode.None, null, true, resultJson, latestGeometryVersion);
-        byte[] frameBytes = JsonSerializer.SerializeToUtf8Bytes(
-            candidate,
-            PhantomWinJsonContext.Default.IpcResponse);
-        if (frameBytes.Length > FrameCodec.MaxFrameBytes)
+
+        // 常规负载远小于 16 MiB 单帧上限（即使按最坏 JSON 转义膨胀 4 倍仍安全），免除重复 SerializeToUtf8Bytes 探测开销；
+        // 仅当超大负载逼近阈值时才精确核算整帧字节数。
+        if (resultJson.Length >= (FrameCodec.MaxFrameBytes / 4))
         {
-            return new IpcResponse(
-                requestId,
-                Success: false,
-                Error: ErrorCode.ERR_INVALID_ARGUMENT,
-                ErrorMessage: $"响应负载大小 ({frameBytes.Length} bytes) 超过 IPC 单帧上限 ({FrameCodec.MaxFrameBytes} bytes)，请传入 region 缩小范围或改用 mode=\"ocr\"。",
-                Dispatched: true,
-                PayloadJson: null,
-                LatestGeometryVersion: latestGeometryVersion);
+            byte[] frameBytes = JsonSerializer.SerializeToUtf8Bytes(
+                candidate,
+                PhantomWinJsonContext.Default.IpcResponse);
+            if (frameBytes.Length > FrameCodec.MaxFrameBytes)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    Error: ErrorCode.ERR_INVALID_ARGUMENT,
+                    ErrorMessage: $"响应负载大小 ({frameBytes.Length} bytes) 超过 IPC 单帧上限 ({FrameCodec.MaxFrameBytes} bytes)，请传入 region 缩小范围或改用 mode=\"ocr\"。",
+                    Dispatched: true,
+                    PayloadJson: null,
+                    LatestGeometryVersion: latestGeometryVersion);
+            }
         }
 
         return candidate;

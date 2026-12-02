@@ -1,4 +1,6 @@
-using System.Runtime.CompilerServices;
+using System.Buffers;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace PhantomWin.Capture;
 
@@ -13,9 +15,9 @@ public sealed record ScaledBgraImage(
 
 /// <summary>
 /// 纯托管 BGRA32 图像处理器（零外部依赖、零 GDI 句柄泄漏）：
-/// 提供长边自适应双线性缩放、ROI 局部裁剪、动作前后帧差异率计算与 PNG 编码。
+/// 提供长边自适应双线性缩放（定点整数 + 预计算查表 + 多核条带并行）、ROI 局部裁剪、动作前后帧差异率计算与 PNG 编码。
 /// </summary>
-public static class ImageProcessor
+public static unsafe class ImageProcessor
 {
     /// <summary>
     /// 按最大长边等比缩小 BGRA32 图像；当 <paramref name="maxEdge"/> &lt;= 0 或原图未超限时原样返回（Scale = 1.0）。
@@ -43,51 +45,145 @@ public static class ImageProcessor
         int outH = Math.Max(1, (int)Math.Round(height * scale, MidpointRounding.AwayFromZero));
         double effectiveScale = (double)outW / width;
 
-        byte[] dst = new byte[outW * outH * 4];
+        byte[] dst = new byte[checked(outW * outH * 4)];
         double xRatio = (double)width / outW;
         double yRatio = (double)height / outH;
         int srcStride = width * 4;
         int dstStride = outW * 4;
 
-        for (int y = 0; y < outH; y++)
+        // 预计算水平采样查表（11-bit 定点数，基底 2048；max(255 * 2048 * 2048) < 1.08e9 永不溢出 int32）
+        int[] x0Offsets = ArrayPool<int>.Shared.Rent(outW);
+        int[] x1Offsets = ArrayPool<int>.Shared.Rent(outW);
+        int[] fxWeights = ArrayPool<int>.Shared.Rent(outW);
+        try
         {
-            double sy = ((y + 0.5) * yRatio) - 0.5;
-            int y0 = Math.Clamp((int)Math.Floor(sy), 0, height - 1);
-            int y1 = Math.Min(y0 + 1, height - 1);
-            double fy = Math.Clamp(sy - y0, 0.0, 1.0);
-            double invFy = 1.0 - fy;
-
-            int row0 = y0 * srcStride;
-            int row1 = y1 * srcStride;
-            int dstRow = y * dstStride;
-
+            int maxSrcX = width - 1;
             for (int x = 0; x < outW; x++)
             {
                 double sx = ((x + 0.5) * xRatio) - 0.5;
-                int x0 = Math.Clamp((int)Math.Floor(sx), 0, width - 1);
-                int x1 = Math.Min(x0 + 1, width - 1);
+                int x0 = Math.Clamp((int)Math.Floor(sx), 0, maxSrcX);
+                int x1 = x0 < maxSrcX ? x0 + 1 : maxSrcX;
                 double fx = Math.Clamp(sx - x0, 0.0, 1.0);
-                double invFx = 1.0 - fx;
-
-                double w00 = invFx * invFy;
-                double w10 = fx * invFy;
-                double w01 = invFx * fy;
-                double w11 = fx * fy;
-
-                int i00 = row0 + (x0 * 4);
-                int i10 = row0 + (x1 * 4);
-                int i01 = row1 + (x0 * 4);
-                int i11 = row1 + (x1 * 4);
-                int d = dstRow + (x * 4);
-
-                dst[d] = ClampByte((bgraPixels[i00] * w00) + (bgraPixels[i10] * w10) + (bgraPixels[i01] * w01) + (bgraPixels[i11] * w11));
-                dst[d + 1] = ClampByte((bgraPixels[i00 + 1] * w00) + (bgraPixels[i10 + 1] * w10) + (bgraPixels[i01 + 1] * w01) + (bgraPixels[i11 + 1] * w11));
-                dst[d + 2] = ClampByte((bgraPixels[i00 + 2] * w00) + (bgraPixels[i10 + 2] * w10) + (bgraPixels[i01 + 2] * w01) + (bgraPixels[i11 + 2] * w11));
-                dst[d + 3] = ClampByte((bgraPixels[i00 + 3] * w00) + (bgraPixels[i10 + 3] * w10) + (bgraPixels[i01 + 3] * w01) + (bgraPixels[i11 + 3] * w11));
+                x0Offsets[x] = x0 * 4;
+                x1Offsets[x] = x1 * 4;
+                fxWeights[x] = (int)Math.Round(fx * 2048.0);
             }
+
+            if (outH >= 128 && (long)outW * outH >= 131_072)
+            {
+                int strips = Math.Clamp(Environment.ProcessorCount, 2, 8);
+                int rowsPerStrip = (outH + strips - 1) / strips;
+                Parallel.For(0, strips, stripIdx =>
+                {
+                    int yStart = stripIdx * rowsPerStrip;
+                    int yEnd = Math.Min(outH, yStart + rowsPerStrip);
+                    if (yStart < yEnd)
+                    {
+                        DownscaleRowRange(
+                            bgraPixels,
+                            dst,
+                            height,
+                            outW,
+                            srcStride,
+                            dstStride,
+                            yRatio,
+                            x0Offsets,
+                            x1Offsets,
+                            fxWeights,
+                            yStart,
+                            yEnd);
+                    }
+                });
+            }
+            else
+            {
+                DownscaleRowRange(
+                    bgraPixels,
+                    dst,
+                    height,
+                    outW,
+                    srcStride,
+                    dstStride,
+                    yRatio,
+                    x0Offsets,
+                    x1Offsets,
+                    fxWeights,
+                    0,
+                    outH);
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(x0Offsets);
+            ArrayPool<int>.Shared.Return(x1Offsets);
+            ArrayPool<int>.Shared.Return(fxWeights);
         }
 
         return new ScaledBgraImage(dst, outW, outH, effectiveScale);
+    }
+
+    private static void DownscaleRowRange(
+        byte[] bgraPixels,
+        byte[] dst,
+        int srcHeight,
+        int outW,
+        int srcStride,
+        int dstStride,
+        double yRatio,
+        int[] x0Offsets,
+        int[] x1Offsets,
+        int[] fxWeights,
+        int yStart,
+        int yEnd)
+    {
+        int maxSrcY = srcHeight - 1;
+        fixed (byte* srcBase = bgraPixels)
+        fixed (byte* dstBase = dst)
+        fixed (int* pX0 = x0Offsets)
+        fixed (int* pX1 = x1Offsets)
+        fixed (int* pFx = fxWeights)
+        {
+            for (int y = yStart; y < yEnd; y++)
+            {
+                double sy = ((y + 0.5) * yRatio) - 0.5;
+                int y0 = Math.Clamp((int)Math.Floor(sy), 0, maxSrcY);
+                int y1 = y0 < maxSrcY ? y0 + 1 : maxSrcY;
+                double fy = Math.Clamp(sy - y0, 0.0, 1.0);
+                int fy11 = (int)Math.Round(fy * 2048.0);
+
+                byte* row0 = srcBase + ((long)y0 * srcStride);
+                byte* row1 = srcBase + ((long)y1 * srcStride);
+                byte* dstRow = dstBase + ((long)y * dstStride);
+
+                for (int x = 0; x < outW; x++)
+                {
+                    int off0 = pX0[x];
+                    int off1 = pX1[x];
+                    int fx11 = pFx[x];
+
+                    byte* p00 = row0 + off0;
+                    byte* p10 = row0 + off1;
+                    byte* p01 = row1 + off0;
+                    byte* p11 = row1 + off1;
+
+                    // 可分离定点双线性插值：每通道仅 2 次整数乘法，精度误差 <= 1 LSB
+                    int bTop = (p00[0] << 11) + ((p10[0] - p00[0]) * fx11);
+                    int bBot = (p01[0] << 11) + ((p11[0] - p01[0]) * fx11);
+                    int gTop = (p00[1] << 11) + ((p10[1] - p00[1]) * fx11);
+                    int gBot = (p01[1] << 11) + ((p11[1] - p01[1]) * fx11);
+                    int rTop = (p00[2] << 11) + ((p10[2] - p00[2]) * fx11);
+                    int rBot = (p01[2] << 11) + ((p11[2] - p01[2]) * fx11);
+                    int aTop = (p00[3] << 11) + ((p10[3] - p00[3]) * fx11);
+                    int aBot = (p01[3] << 11) + ((p11[3] - p01[3]) * fx11);
+
+                    byte* d = dstRow + (x * 4);
+                    d[0] = (byte)(((bTop << 11) + ((bBot - bTop) * fy11) + (1 << 21)) >> 22);
+                    d[1] = (byte)(((gTop << 11) + ((gBot - gTop) * fy11) + (1 << 21)) >> 22);
+                    d[2] = (byte)(((rTop << 11) + ((rBot - rTop) * fy11) + (1 << 21)) >> 22);
+                    d[3] = (byte)(((aTop << 11) + ((aBot - aTop) * fy11) + (1 << 21)) >> 22);
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -179,22 +275,61 @@ public static class ImageProcessor
         int sampled = 0;
         int changed = 0;
         int threshold = Math.Max(1, channelSumThreshold);
+        int rowStride = beforeWidth * 4;
 
-        for (int y = 0; y < beforeHeight; y += step)
+        fixed (byte* pBefore = beforeBgra)
+        fixed (byte* pAfter = afterBgra)
         {
-            int rowOffset = y * beforeWidth * 4;
-            for (int x = 0; x < beforeWidth; x += step)
+            for (int y = 0; y < beforeHeight; y += step)
             {
-                int idx = rowOffset + (x * 4);
-                int diff = Math.Abs(beforeSpan[idx] - afterSpan[idx])
-                         + Math.Abs(beforeSpan[idx + 1] - afterSpan[idx + 1])
-                         + Math.Abs(beforeSpan[idx + 2] - afterSpan[idx + 2]);
-                if (diff >= threshold)
+                byte* bRow = pBefore + ((long)y * rowStride);
+                byte* aRow = pAfter + ((long)y * rowStride);
+                int x = 0;
+
+                if (step == 1 && Avx2.IsSupported && beforeWidth >= 8)
                 {
-                    changed++;
+                    int vecEnd = beforeWidth & ~7;
+                    for (; x < vecEnd; x += 8)
+                    {
+                        byte* bPtr = bRow + (x * 4);
+                        byte* aPtr = aRow + (x * 4);
+                        Vector256<byte> vb = Avx.LoadVector256(bPtr);
+                        Vector256<byte> va = Avx.LoadVector256(aPtr);
+                        // 若整组 8 像素（32 字节）完全相同，直接零分支跳过
+                        if (Avx2.MoveMask(Avx2.CompareEqual(vb, va)) == -1)
+                        {
+                            sampled += 8;
+                            continue;
+                        }
+
+                        for (int k = 0; k < 32; k += 4)
+                        {
+                            int diff = Math.Abs(bPtr[k] - aPtr[k])
+                                     + Math.Abs(bPtr[k + 1] - aPtr[k + 1])
+                                     + Math.Abs(bPtr[k + 2] - aPtr[k + 2]);
+                            if (diff >= threshold)
+                            {
+                                changed++;
+                            }
+                        }
+
+                        sampled += 8;
+                    }
                 }
 
-                sampled++;
+                for (; x < beforeWidth; x += step)
+                {
+                    int idx = x * 4;
+                    int diff = Math.Abs(bRow[idx] - aRow[idx])
+                             + Math.Abs(bRow[idx + 1] - aRow[idx + 1])
+                             + Math.Abs(bRow[idx + 2] - aRow[idx + 2]);
+                    if (diff >= threshold)
+                    {
+                        changed++;
+                    }
+
+                    sampled++;
+                }
             }
         }
 
@@ -211,20 +346,4 @@ public static class ImageProcessor
         int dpi,
         CancellationToken ct) =>
         PngFrameEncoder.EncodePngBase64Async(bgraPixels, width, height, dpi, ct);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static byte ClampByte(double value)
-    {
-        if (value <= 0.0)
-        {
-            return 0;
-        }
-
-        if (value >= 255.0)
-        {
-            return 255;
-        }
-
-        return (byte)(value + 0.5);
-    }
 }
