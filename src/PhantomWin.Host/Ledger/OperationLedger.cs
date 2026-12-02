@@ -37,6 +37,7 @@ public sealed class OperationLedger
     private readonly Dictionary<string, OperationLedgerEntry> _entries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IdempotencyEntry> _idempotency = new(StringComparer.Ordinal);
     private readonly HashSet<string> _persistedInFlightKeys = new(StringComparer.Ordinal);
+    private bool _directoryEnsured;
 
     public OperationLedger(string? ledgerDirectory = null, TimeProvider? timeProvider = null, TimeSpan? idempotencyTtl = null)
     {
@@ -77,8 +78,8 @@ public sealed class OperationLedger
 
         lock (_sync)
         {
+            // Created/Admitted 为派发前纯内存态（崩溃时未向目标应用发出副作用），合并至 MarkDispatched/Complete 落盘以消除 2 次冗余 NTFS 打开/刷盘。
             _entries[operationId] = entry;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(entry, PhantomWinJsonOptions.CamelCaseEnum));
         }
 
         return entry;
@@ -92,7 +93,8 @@ public sealed class OperationLedger
             envelope,
             dispatched: null,
             confirmed: null,
-            globalFrozen: globalFrozen);
+            globalFrozen: globalFrozen,
+            persistToDisk: false);
     }
 
     public OperationLedgerEntry MarkDispatched(string operationId, int workerEpoch, bool globalFrozen = false)
@@ -118,7 +120,7 @@ public sealed class OperationLedger
             };
 
             _entries[operationId] = updated;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, PhantomWinJsonOptions.CamelCaseEnum));
+            AppendJsonBytesLocked(_ledgerFilePath, JsonSerializer.SerializeToUtf8Bytes(updated, PhantomWinJsonOptions.CamelCaseEnum));
             return updated;
         }
     }
@@ -160,7 +162,7 @@ public sealed class OperationLedger
             _entries[operationId] = completed;
             if (persistToDisk)
             {
-                AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(completed, PhantomWinJsonOptions.CamelCaseEnum));
+                AppendJsonBytesLocked(_ledgerFilePath, JsonSerializer.SerializeToUtf8Bytes(completed, PhantomWinJsonOptions.CamelCaseEnum));
             }
             return completed;
         }
@@ -195,7 +197,7 @@ public sealed class OperationLedger
             };
 
             _entries[operationId] = updated;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, PhantomWinJsonOptions.CamelCaseEnum));
+            AppendJsonBytesLocked(_ledgerFilePath, JsonSerializer.SerializeToUtf8Bytes(updated, PhantomWinJsonOptions.CamelCaseEnum));
             return updated;
         }
     }
@@ -329,7 +331,7 @@ public sealed class OperationLedger
 
             _idempotency[normalizedKey] = entry;
             _persistedInFlightKeys.Add(normalizedKey);
-            AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(entry, PhantomWinJsonOptions.CamelCaseEnum));
+            AppendJsonBytesLocked(_idempotencyFilePath, JsonSerializer.SerializeToUtf8Bytes(entry, PhantomWinJsonOptions.CamelCaseEnum));
         }
     }
 
@@ -359,7 +361,7 @@ public sealed class OperationLedger
                         RequestDigest: entry.RequestDigest,
                         InFlight: false,
                         ExpiresAtUtc: null);
-                    AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(tombstone, PhantomWinJsonOptions.CamelCaseEnum));
+                    AppendJsonBytesLocked(_idempotencyFilePath, JsonSerializer.SerializeToUtf8Bytes(tombstone, PhantomWinJsonOptions.CamelCaseEnum));
                 }
             }
         }
@@ -392,7 +394,7 @@ public sealed class OperationLedger
 
             _idempotency[normalizedKey] = record;
             _persistedInFlightKeys.Remove(normalizedKey);
-            AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(record, PhantomWinJsonOptions.CamelCaseEnum));
+            AppendJsonBytesLocked(_idempotencyFilePath, JsonSerializer.SerializeToUtf8Bytes(record, PhantomWinJsonOptions.CamelCaseEnum));
         }
     }
 
@@ -410,7 +412,8 @@ public sealed class OperationLedger
         OperationEnvelope? envelope,
         bool? dispatched,
         bool? confirmed,
-        bool globalFrozen)
+        bool globalFrozen,
+        bool persistToDisk = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
 
@@ -433,7 +436,10 @@ public sealed class OperationLedger
             };
 
             _entries[operationId] = updated;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, PhantomWinJsonOptions.CamelCaseEnum));
+            if (persistToDisk)
+            {
+                AppendJsonBytesLocked(_ledgerFilePath, JsonSerializer.SerializeToUtf8Bytes(updated, PhantomWinJsonOptions.CamelCaseEnum));
+            }
             return updated;
         }
     }
@@ -566,13 +572,38 @@ public sealed class OperationLedger
         }
     }
 
-    private void AppendJsonLineLocked(string filePath, string jsonLine)
+    private void AppendJsonBytesLocked(string filePath, byte[] utf8Json)
     {
-        Directory.CreateDirectory(_ledgerDirectory);
-        using FileStream fs = new(filePath, FileMode.Append, FileAccess.Write, FileShare.Read);
-        using StreamWriter writer = new(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        writer.WriteLine(jsonLine);
-        writer.Flush();
+        if (!_directoryEnsured)
+        {
+            Directory.CreateDirectory(_ledgerDirectory);
+            _directoryEnsured = true;
+        }
+
+        byte[] lineBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(utf8Json.Length + 1);
+        try
+        {
+            utf8Json.AsSpan().CopyTo(lineBuf);
+            lineBuf[utf8Json.Length] = (byte)'\n';
+            int total = utf8Json.Length + 1;
+
+            try
+            {
+                using FileStream fs = new(filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                fs.Write(lineBuf, 0, total);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                Directory.CreateDirectory(_ledgerDirectory);
+                _directoryEnsured = true;
+                using FileStream fs = new(filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                fs.Write(lineBuf, 0, total);
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(lineBuf);
+        }
     }
 
     private sealed record IdempotencyEntry(

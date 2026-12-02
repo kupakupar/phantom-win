@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.IO;
 using System.Runtime.InteropServices;
 using PhantomWin.Contracts.Identity;
@@ -29,7 +30,15 @@ public static unsafe partial class WindowIdentityResolver
         "Scintilla"
     };
 
-    public static WindowFramework DetectFramework(long hwnd, int pid, string className)
+    public static WindowFramework DetectFramework(long hwnd, int pid, string className) =>
+        DetectFramework(hwnd, pid, className, knownStartTicks: 0, knownExePath: null);
+
+    internal static WindowFramework DetectFramework(
+        long hwnd,
+        int pid,
+        string className,
+        long knownStartTicks,
+        string? knownExePath)
     {
         string resolvedClass = className ?? string.Empty;
         bool validHwnd = IsWindowValid(hwnd);
@@ -39,12 +48,23 @@ public static unsafe partial class WindowIdentityResolver
             resolvedClass = GetClassName(hwnd);
         }
 
+        // 最高优先级类名直接短路（WinUI 3 顶层类名无法被任何子窗/模块规则覆盖，零跨进程枚举）
+        if (string.Equals(resolvedClass, "WinUIDesktopWin32WindowClass", StringComparison.Ordinal))
+        {
+            return WindowFramework.WinUi3;
+        }
+
         int effectivePid = pid;
+        long effectiveStartTicks = knownStartTicks;
+        string? exePath = knownExePath;
+
         if (effectivePid <= 0 && validHwnd)
         {
             uint rawPid = 0;
             PInvoke.GetWindowThreadProcessId(new HWND((nint)hwnd), &rawPid);
             effectivePid = (int)rawPid;
+            effectiveStartTicks = 0;
+            exePath = null;
         }
 
         if (string.Equals(resolvedClass, "ApplicationFrameWindow", StringComparison.Ordinal) &&
@@ -52,20 +72,49 @@ public static unsafe partial class WindowIdentityResolver
             effectivePid > 0)
         {
             var (contentPid, _) = ResolveUwpContent(hwnd, effectivePid);
-            if (contentPid > 0)
+            if (contentPid > 0 && contentPid != effectivePid)
             {
                 effectivePid = contentPid;
+                effectiveStartTicks = 0;
+                exePath = null;
             }
         }
 
-        HashSet<string> childClasses = validHwnd
-            ? CollectChildClassNames(hwnd)
-            : new HashSet<string>(StringComparer.Ordinal);
+        if (effectivePid > 0 && effectiveStartTicks <= 0)
+        {
+            effectiveStartTicks = GetProcessStartTimeUtcTicks(effectivePid);
+        }
 
-        string? exePath = effectivePid > 0 ? GetProcessImagePath(effectivePid) : null;
+        if (effectivePid > 0 && exePath is null)
+        {
+            exePath = GetProcessImagePath(effectivePid, effectiveStartTicks);
+        }
+
         var (modules, modulesEnumerated) = effectivePid > 0
-            ? EnumerateProcessModules(effectivePid)
-            : (new HashSet<string>(StringComparer.OrdinalIgnoreCase), false);
+            ? EnumerateProcessModules(effectivePid, effectiveStartTicks)
+            : ((IReadOnlySet<string>)FrozenSet<string>.Empty, false);
+
+        // 先基于类名 + 已缓存进程模块执行零子窗遍历分类；
+        // 当模块已枚举且已明确命中非 Win32Raw/Unknown 框架时，任何子窗类名均不可能改变分类结果，直接跳过 EnumChildWindows。
+        WindowFramework preliminary = ClassifyFramework(
+            resolvedClass,
+            exePath,
+            modules,
+            FrozenSet<string>.Empty,
+            modulesEnumerated);
+
+        if (!validHwnd ||
+            (modulesEnumerated &&
+             preliminary is not (WindowFramework.Win32Raw or WindowFramework.Unknown)))
+        {
+            return preliminary;
+        }
+
+        HashSet<string> childClasses = CollectChildClassNames(hwnd);
+        if (childClasses.Count == 0)
+        {
+            return preliminary;
+        }
 
         return ClassifyFramework(resolvedClass, exePath, modules, childClasses, modulesEnumerated);
     }
@@ -169,12 +218,16 @@ public static unsafe partial class WindowIdentityResolver
             string? dir = Path.GetDirectoryName(exePath);
             if (!string.IsNullOrEmpty(dir))
             {
-                string resourcesDir = Path.Combine(dir, "resources");
-                if (File.Exists(Path.Combine(resourcesDir, "app.asar")) ||
-                    File.Exists(Path.Combine(resourcesDir, "default_app.asar")))
+                if (ProcessMetadataCache.TryGetElectronDir(dir, out bool cachedElectron))
                 {
-                    return true;
+                    return cachedElectron;
                 }
+
+                string resourcesDir = Path.Combine(dir, "resources");
+                bool isElectronDir = File.Exists(Path.Combine(resourcesDir, "app.asar")) ||
+                                     File.Exists(Path.Combine(resourcesDir, "default_app.asar"));
+                ProcessMetadataCache.StoreElectronDir(dir, isElectronDir);
+                return isElectronDir;
             }
         }
 
@@ -227,12 +280,13 @@ public static unsafe partial class WindowIdentityResolver
         return classes;
     }
 
-    private static (IReadOnlySet<string> Modules, bool Enumerated) EnumerateProcessModules(int pid)
+    private static (IReadOnlySet<string> Modules, bool Enumerated) EnumerateProcessModules(int pid, long knownStartTicks)
     {
-        long startTicks = GetProcessStartTimeUtcTicks(pid);
-        if (startTicks > 0 && ProcessMetadataCache.TryGetModules(pid, startTicks, out IReadOnlySet<string> cachedModules))
+        long startTicks = knownStartTicks > 0 ? knownStartTicks : GetProcessStartTimeUtcTicks(pid);
+        if (startTicks > 0 &&
+            ProcessMetadataCache.TryGetModulesResult(pid, startTicks, out IReadOnlySet<string> cachedModules, out bool cachedEnumerated))
         {
-            return (cachedModules, true);
+            return (cachedModules, cachedEnumerated);
         }
 
         var modules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -250,12 +304,22 @@ public static unsafe partial class WindowIdentityResolver
                     continue;
                 }
 
+                if (startTicks > 0)
+                {
+                    ProcessMetadataCache.StoreModules(pid, startTicks, Array.Empty<string>(), modulesEnumerated: false);
+                }
+
                 return (modules, false);
             }
 
             var entry = new MODULEENTRY32W { dwSize = (uint)sizeof(MODULEENTRY32W) };
             if (!PInvoke.Module32FirstW(snapshot, ref entry))
             {
+                if (startTicks > 0)
+                {
+                    ProcessMetadataCache.StoreModules(pid, startTicks, Array.Empty<string>(), modulesEnumerated: false);
+                }
+
                 return (modules, false);
             }
 

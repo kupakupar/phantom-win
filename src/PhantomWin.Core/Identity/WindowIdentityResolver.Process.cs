@@ -15,14 +15,17 @@ public static unsafe partial class WindowIdentityResolver
     private static long _cachedParentSnapshotTimestamp;
     private static long _cachedParentSnapshotUtcTicks;
 
-    public static IntegrityLevel GetIntegrityLevel(int pid)
+    public static IntegrityLevel GetIntegrityLevel(int pid) =>
+        GetIntegrityLevel(pid, knownStartTicks: 0);
+
+    internal static IntegrityLevel GetIntegrityLevel(int pid, long knownStartTicks)
     {
         if (pid <= 0)
         {
             return IntegrityLevel.Unknown;
         }
 
-        long startTicks = GetProcessStartTimeUtcTicks(pid);
+        long startTicks = knownStartTicks > 0 ? knownStartTicks : GetProcessStartTimeUtcTicks(pid);
         if (startTicks > 0 && ProcessMetadataCache.TryGetIntegrityLevel(pid, startTicks, out IntegrityLevel cachedIntegrity))
         {
             return cachedIntegrity;
@@ -93,14 +96,17 @@ public static unsafe partial class WindowIdentityResolver
         _ => IntegrityLevel.Protected
     };
 
-    public static string? GetProcessImagePath(int pid)
+    public static string? GetProcessImagePath(int pid) =>
+        GetProcessImagePath(pid, knownStartTicks: 0);
+
+    internal static string? GetProcessImagePath(int pid, long knownStartTicks)
     {
         if (pid <= 0)
         {
             return null;
         }
 
-        long startTicks = GetProcessStartTimeUtcTicks(pid);
+        long startTicks = knownStartTicks > 0 ? knownStartTicks : GetProcessStartTimeUtcTicks(pid);
         if (startTicks > 0 && ProcessMetadataCache.TryGetExePath(pid, startTicks, out string? cachedPath))
         {
             return cachedPath;

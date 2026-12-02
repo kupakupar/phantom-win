@@ -36,7 +36,15 @@ public static unsafe partial class WindowIdentityResolver
         return (int)pid;
     }
 
-    public static WindowIdentity? ResolveIdentity(long hwnd, int hostEpoch, long generation)
+    public static WindowIdentity? ResolveIdentity(long hwnd, int hostEpoch, long generation) =>
+        ResolveIdentity(hwnd, hostEpoch, generation, knownClassName: null, pidStartTicksCache: null);
+
+    internal static WindowIdentity? ResolveIdentity(
+        long hwnd,
+        int hostEpoch,
+        long generation,
+        string? knownClassName,
+        Dictionary<int, long>? pidStartTicksCache)
     {
         if (!IsWindowValid(hwnd))
         {
@@ -56,20 +64,34 @@ public static unsafe partial class WindowIdentityResolver
             : 0;
 
         string desktopName = GetThreadDesktopName(tid);
-        long processStartTimeUtcTicks = GetProcessStartTimeUtcTicks((int)pid);
-        string className = GetClassName(hwnd);
+        int intPid = (int)pid;
+        long processStartTimeUtcTicks;
+        if (pidStartTicksCache is not null)
+        {
+            if (!pidStartTicksCache.TryGetValue(intPid, out processStartTimeUtcTicks))
+            {
+                processStartTimeUtcTicks = GetProcessStartTimeUtcTicks(intPid);
+                pidStartTicksCache[intPid] = processStartTimeUtcTicks;
+            }
+        }
+        else
+        {
+            processStartTimeUtcTicks = GetProcessStartTimeUtcTicks(intPid);
+        }
+
+        string className = knownClassName ?? GetClassName(hwnd);
 
         int contentPid = 0;
         long contentHwnd = 0;
         if (string.Equals(className, "ApplicationFrameWindow", StringComparison.Ordinal))
         {
-            (contentPid, contentHwnd) = ResolveUwpContent(hwnd, (int)pid);
+            (contentPid, contentHwnd) = ResolveUwpContent(hwnd, intPid);
         }
 
         return new WindowIdentity(
             SessionId: sessionId,
             DesktopName: desktopName,
-            Pid: (int)pid,
+            Pid: intPid,
             ProcessStartTimeUtcTicks: processStartTimeUtcTicks,
             Hwnd: hwnd,
             Generation: generation,
@@ -424,6 +446,24 @@ public static unsafe partial class WindowIdentityResolver
         return true;
     }
 
+    internal static bool IsDwmCloakedHandle(HWND handle) => IsDwmCloaked(handle);
+
+    internal static bool IsZeroAlphaLayeredWindow(HWND handle, uint exStyle)
+    {
+        const uint layered = (uint)WINDOW_EX_STYLE.WS_EX_LAYERED;
+        if ((exStyle & layered) == 0)
+        {
+            return false;
+        }
+
+        COLORREF key = default;
+        byte alpha = 255;
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS flags = default;
+        return PInvoke.GetLayeredWindowAttributes(handle, &key, &alpha, &flags) &&
+               (flags & LAYERED_WINDOW_ATTRIBUTES_FLAGS.LWA_ALPHA) != 0 &&
+               alpha == 0;
+    }
+
     private static bool IsDwmCloaked(HWND handle)
     {
         uint cloaked = 0;
@@ -439,8 +479,7 @@ public static unsafe partial class WindowIdentityResolver
     {
         if (candidate == targetHwnd ||
             !PInvoke.IsWindowVisible(candidate) ||
-            PInvoke.IsIconic(candidate) ||
-            IsDwmCloaked(candidate))
+            PInvoke.IsIconic(candidate))
         {
             return false;
         }
@@ -449,22 +488,30 @@ public static unsafe partial class WindowIdentityResolver
         const uint layered = (uint)WINDOW_EX_STYLE.WS_EX_LAYERED;
         const uint transparent = (uint)WINDOW_EX_STYLE.WS_EX_TRANSPARENT;
 
-        if ((exStyle & (layered | transparent)) == (layered | transparent))
+        if ((exStyle & (layered | transparent)) == (layered | transparent) ||
+            IsZeroAlphaLayeredWindow(candidate, exStyle))
         {
             return false;
         }
 
-        if ((exStyle & layered) != 0)
+        // 先用极轻量的本地 GetWindowRect 做粗碰撞剪枝（GetWindowRect 恒为 DWMWA_EXTENDED_FRAME_BOUNDS 的超集），
+        // 非相交上层窗直接跳过两次跨进程 DWM ALPC 往返。
+        if (PInvoke.GetWindowRect(candidate, out RECT rawRect))
         {
-            COLORREF key = default;
-            byte alpha = 255;
-            LAYERED_WINDOW_ATTRIBUTES_FLAGS flags = default;
-            if (PInvoke.GetLayeredWindowAttributes(candidate, &key, &alpha, &flags) &&
-                (flags & LAYERED_WINDOW_ATTRIBUTES_FLAGS.LWA_ALPHA) != 0 &&
-                alpha == 0)
+            if (rawRect.right <= rawRect.left ||
+                rawRect.bottom <= rawRect.top ||
+                rawRect.right <= targetBounds.Left ||
+                rawRect.left >= targetBounds.Right ||
+                rawRect.bottom <= targetBounds.Top ||
+                rawRect.top >= targetBounds.Bottom)
             {
                 return false;
             }
+        }
+
+        if (IsDwmCloaked(candidate))
+        {
+            return false;
         }
 
         ScreenRect candidateBounds = GetExtendedFrameBounds((long)(nint)candidate);

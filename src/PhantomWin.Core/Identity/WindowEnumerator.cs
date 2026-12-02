@@ -135,7 +135,10 @@ public static unsafe class WindowEnumerator
         Func<string, string, long, int, bool>? earlyProcessFilter)
     {
         IReadOnlyList<long> topLevelHandles = WindowIdentityResolver.EnumerateTopLevelWindows();
-        var results = new List<EnumeratedWindow>(topLevelHandles.Count);
+        var results = new List<EnumeratedWindow>(Math.Min(topLevelHandles.Count, 64));
+        // EnumWindows 严格按 Z 序从顶层到底层返回：单遍维护上层可见不透明窗矩形列表，将 O(N^2) GW_HWNDPREV 降为 O(N)。
+        var occludersAbove = new List<ScreenRect>(32);
+        var pidStartTicksCache = new Dictionary<int, long>(32);
 
         foreach (long hwnd in topLevelHandles)
         {
@@ -146,7 +149,9 @@ public static unsafe class WindowEnumerator
                 generation,
                 applyGhostFilter: true,
                 isManagedBrowserPredicate,
-                earlyProcessFilter);
+                earlyProcessFilter,
+                occludersAbove,
+                pidStartTicksCache);
             if (snapshot is not null)
             {
                 results.Add(snapshot);
@@ -171,7 +176,9 @@ public static unsafe class WindowEnumerator
             generation,
             applyGhostFilter: false,
             isManagedBrowserPredicate,
-            earlyProcessFilter: null);
+            earlyProcessFilter: null,
+            occludersAbove: null,
+            pidStartTicksCache: null);
     }
 
     private static EnumeratedWindow? TryBuildSnapshot(
@@ -180,7 +187,9 @@ public static unsafe class WindowEnumerator
         long generation,
         bool applyGhostFilter,
         Func<long, int, bool>? isManagedBrowserPredicate,
-        Func<string, string, long, int, bool>? earlyProcessFilter)
+        Func<string, string, long, int, bool>? earlyProcessFilter,
+        List<ScreenRect>? occludersAbove,
+        Dictionary<int, long>? pidStartTicksCache)
     {
         if (!WindowIdentityResolver.IsWindowValid(hwnd))
         {
@@ -208,17 +217,61 @@ public static unsafe class WindowEnumerator
             return null;
         }
 
-        string className = WindowIdentityResolver.GetClassName(hwnd);
-        string title = WindowIdentityResolver.GetWindowText(hwnd);
-        ScreenRect bounds = WindowIdentityResolver.GetExtendedFrameBounds(hwnd);
+        ScreenRect bounds;
+        WindowVisualState state;
+        if (occludersAbove is not null)
+        {
+            if (isIconic)
+            {
+                state = WindowVisualState.Minimized;
+                bounds = WindowIdentityResolver.GetExtendedFrameBounds(hwnd);
+            }
+            else if (!isVisible || WindowIdentityResolver.IsDwmCloakedHandle(handle))
+            {
+                state = WindowVisualState.Cloaked;
+                bounds = WindowIdentityResolver.GetExtendedFrameBounds(hwnd);
+            }
+            else
+            {
+                bounds = WindowIdentityResolver.GetExtendedFrameBounds(hwnd);
+                bool occluded = !bounds.IsEmpty && IntersectsAnyOccluder(occludersAbove, bounds);
+                state = occluded ? WindowVisualState.Occluded : WindowVisualState.Visible;
 
-        WindowIdentity? identity = WindowIdentityResolver.ResolveIdentity(hwnd, hostEpoch, generation);
+                // 即使该窗后续被幽灵/未授权规则过滤，只要它对桌面可见且不透明，仍必须记录为下方窗口的真实遮挡层。
+                if (!bounds.IsEmpty &&
+                    !isClickThrough &&
+                    !WindowIdentityResolver.IsZeroAlphaLayeredWindow(handle, exStyle))
+                {
+                    occludersAbove.Add(bounds);
+                }
+            }
+        }
+        else
+        {
+            bounds = WindowIdentityResolver.GetExtendedFrameBounds(hwnd);
+            state = WindowIdentityResolver.GetVisualState(hwnd);
+        }
+
+        string className = WindowIdentityResolver.GetClassName(hwnd);
+        if (applyGhostFilter && ShellGhostClasses.Contains(className))
+        {
+            return null;
+        }
+
+        string title = WindowIdentityResolver.GetWindowText(hwnd);
+
+        WindowIdentity? identity = WindowIdentityResolver.ResolveIdentity(
+            hwnd,
+            hostEpoch,
+            generation,
+            className,
+            pidStartTicksCache);
         if (identity is null)
         {
             return null;
         }
 
-        string hostExePath = WindowIdentityResolver.GetProcessImagePath(identity.Pid) ?? string.Empty;
+        string hostExePath = WindowIdentityResolver.GetProcessImagePath(identity.Pid, identity.ProcessStartTimeUtcTicks) ?? string.Empty;
         string hostExeName = string.IsNullOrEmpty(hostExePath) ? string.Empty : Path.GetFileName(hostExePath);
 
         if (identity.ContentPid == 0 && IsApplicationFrameHost(className, hostExeName))
@@ -231,12 +284,13 @@ public static unsafe class WindowEnumerator
         }
 
         int effectivePid = identity.ContentPid > 0 ? identity.ContentPid : identity.Pid;
+        long effectiveStartTicks = GetStartTicksCached(effectivePid, identity.Pid, identity.ProcessStartTimeUtcTicks, pidStartTicksCache);
         string effectiveExePath;
         string exeName;
         if (identity.ContentPid > 0)
         {
             // UWP ContentPid 穿透失败时严禁回退为 ApplicationFrameHost，确保 fail-closed 拒绝未知内容。
-            effectiveExePath = WindowIdentityResolver.GetProcessImagePath(identity.ContentPid) ?? string.Empty;
+            effectiveExePath = WindowIdentityResolver.GetProcessImagePath(identity.ContentPid, effectiveStartTicks) ?? string.Empty;
             exeName = string.IsNullOrEmpty(effectiveExePath)
                 ? string.Empty
                 : Path.GetFileName(effectiveExePath);
@@ -254,20 +308,10 @@ public static unsafe class WindowEnumerator
             return null;
         }
 
-        long effectiveStartTicks = effectivePid == identity.Pid
-            ? identity.ProcessStartTimeUtcTicks
-            : WindowIdentityResolver.GetProcessStartTimeUtcTicks(effectivePid);
-        string? exeVersion = TryGetExeVersion(effectiveExePath, effectivePid, effectiveStartTicks);
-
         bool isFixture = IsFixtureExe(exeName) || IsFixtureExe(hostExeName);
 
         if (applyGhostFilter)
         {
-            if (ShellGhostClasses.Contains(className))
-            {
-                return null;
-            }
-
             if (isFixture)
             {
                 // 保留全部 Fixture.*.exe 测试主窗（含最小化、遮挡、离屏甚至无标题测试窗口），仅跳过 0x0 且非最小化的内部辅助窗口或系统无标题悬浮工具窗。
@@ -286,8 +330,6 @@ public static unsafe class WindowEnumerator
             }
         }
 
-        WindowVisualState state = WindowIdentityResolver.GetVisualState(hwnd);
-
         if (applyGhostFilter && !isFixture && state == WindowVisualState.Cloaked)
         {
             bool isToolWindow = IsToolWindow(exStyle);
@@ -298,15 +340,23 @@ public static unsafe class WindowEnumerator
             }
         }
 
-        WindowFramework framework = ResolveFrameworkWithUwpContent(hwnd, identity, effectivePid, className);
+        WindowFramework framework = ResolveFrameworkWithUwpContent(
+            hwnd,
+            identity,
+            effectivePid,
+            effectiveStartTicks,
+            effectiveExePath,
+            className);
 
         if (applyGhostFilter && !isFixture && string.IsNullOrWhiteSpace(title) && framework == WindowFramework.Unknown)
         {
             return null;
         }
 
+        // 仅对通过全部过滤的存活窗口读取 PE 版本、DPI、完整性与防截屏标记
+        string? exeVersion = TryGetExeVersion(effectiveExePath, effectivePid, effectiveStartTicks);
         DpiInfo dpiInfo = WindowIdentityResolver.GetDpiInfo(hwnd);
-        IntegrityLevel integrity = WindowIdentityResolver.GetIntegrityLevel(effectivePid);
+        IntegrityLevel integrity = WindowIdentityResolver.GetIntegrityLevel(effectivePid, effectiveStartTicks);
 
         bool captureProtected = WindowIdentityResolver.IsCaptureProtected(hwnd);
         bool isManagedBrowser = isManagedBrowserPredicate is not null && isManagedBrowserPredicate(hwnd, effectivePid);
@@ -328,13 +378,66 @@ public static unsafe class WindowEnumerator
             IsManagedBrowser: isManagedBrowser);
     }
 
+    private static bool IntersectsAnyOccluder(List<ScreenRect> occluders, ScreenRect target)
+    {
+        for (int i = 0; i < occluders.Count; i++)
+        {
+            ScreenRect upper = occluders[i];
+            if (Math.Min(target.Right, upper.Right) > Math.Max(target.Left, upper.Left) &&
+                Math.Min(target.Bottom, upper.Bottom) > Math.Max(target.Top, upper.Top))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static long GetStartTicksCached(
+        int pid,
+        int identityPid,
+        long identityStartTicks,
+        Dictionary<int, long>? cache)
+    {
+        if (pid == identityPid && identityStartTicks > 0)
+        {
+            return identityStartTicks;
+        }
+
+        if (pid <= 0)
+        {
+            return 0;
+        }
+
+        if (cache is not null)
+        {
+            if (cache.TryGetValue(pid, out long cached))
+            {
+                return cached;
+            }
+
+            long resolved = WindowIdentityResolver.GetProcessStartTimeUtcTicks(pid);
+            cache[pid] = resolved;
+            return resolved;
+        }
+
+        return WindowIdentityResolver.GetProcessStartTimeUtcTicks(pid);
+    }
+
     private static WindowFramework ResolveFrameworkWithUwpContent(
         long hwnd,
         WindowIdentity identity,
         int effectivePid,
+        long effectiveStartTicks,
+        string effectiveExePath,
         string className)
     {
-        WindowFramework framework = WindowIdentityResolver.DetectFramework(hwnd, effectivePid, className);
+        WindowFramework framework = WindowIdentityResolver.DetectFramework(
+            hwnd,
+            effectivePid,
+            className,
+            effectiveStartTicks,
+            string.IsNullOrEmpty(effectiveExePath) ? null : effectiveExePath);
         if (framework != WindowFramework.Unknown)
         {
             return framework;
@@ -346,7 +449,9 @@ public static unsafe class WindowEnumerator
             WindowFramework contentFramework = WindowIdentityResolver.DetectFramework(
                 identity.ContentHwnd,
                 identity.ContentPid,
-                contentClass);
+                contentClass,
+                effectiveStartTicks,
+                string.IsNullOrEmpty(effectiveExePath) ? null : effectiveExePath);
             if (contentFramework != WindowFramework.Unknown)
             {
                 return contentFramework;
@@ -420,13 +525,18 @@ public static unsafe class WindowEnumerator
 
         if (pid > 0 &&
             startTicks > 0 &&
-            ProcessMetadataCache.TryGetExeVersion(pid, startTicks, exePath, out string? cachedVersion))
+            ProcessMetadataCache.TryGetExeVersionOrMissing(pid, startTicks, exePath, out string? cachedVersion))
         {
             return cachedVersion;
         }
 
         if (!File.Exists(exePath))
         {
+            if (pid > 0 && startTicks > 0)
+            {
+                ProcessMetadataCache.StoreExeVersionMissing(pid, startTicks, exePath);
+            }
+
             return null;
         }
 
@@ -437,15 +547,27 @@ public static unsafe class WindowEnumerator
                 ? info.FileVersion
                 : (string.IsNullOrWhiteSpace(info.ProductVersion) ? null : info.ProductVersion);
 
-            if (pid > 0 && startTicks > 0 && !string.IsNullOrWhiteSpace(resolved))
+            if (pid > 0 && startTicks > 0)
             {
-                ProcessMetadataCache.StoreExeVersion(pid, startTicks, exePath, resolved);
+                if (!string.IsNullOrWhiteSpace(resolved))
+                {
+                    ProcessMetadataCache.StoreExeVersion(pid, startTicks, exePath, resolved);
+                }
+                else
+                {
+                    ProcessMetadataCache.StoreExeVersionMissing(pid, startTicks, exePath);
+                }
             }
 
             return resolved;
         }
         catch
         {
+            if (pid > 0 && startTicks > 0)
+            {
+                ProcessMetadataCache.StoreExeVersionMissing(pid, startTicks, exePath);
+            }
+
             return null;
         }
     }
