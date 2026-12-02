@@ -37,6 +37,25 @@
 - **背景**：仅靠人工 Review 无法防止未来多个 Agent 并行开发重新引入重复规则、阴影 DTO 或巨型文件退化。
 - **决策**：在 `PhantomWin.Tests.Unit\ArchitectureTests.cs` 增加机器可执行的静态架构测试（无循环工程依赖、无阴影 IPC DTO、SSOT 浏览器列表/Chromium 族/Tier 常量/ES_PASSWORD 防扩散、已治理核心文件行数上限防退化），并在 `scripts/gate.ps1` 增加 `-Milestone V4` 与 `-Milestone All`。
 
-## ADR-008（待产品/架构确认）：`DirectInputFallback.cs` 的 29 个手工 `[DllImport]` 隔离策略
-- **背景**：`DirectInputFallback.cs` 使用 `[DllImport]` 而非 CsWin32 `NativeMethods.txt`，原因在于 `NativeMethodsAllowlistTests.cs` 在全库 `NativeMethods.txt` 上硬禁 `SendInput`/`SetForegroundWindow`/`OpenClipboard`。
-- **决策（暂保持不变并记录待确认）**：不破坏现有 `NativeMethodsAllowlistTests` 强安全守卫；如需统一改为 CsWin32，需明确是否单独拆出 `PhantomWin.DirectInput` 受限程序集并在 `NativeMethodsAllowlistTests` 中仅对该程序集授予显式声明豁免。
+## ADR-008（待产品/架构确认）：`DirectInputNative.cs` 的 29 个手工 `[DllImport]` 隔离策略
+- **背景**：Tier4 直达通道使用 `[DllImport]` 而非 CsWin32 `NativeMethods.txt`，原因在于 `NativeMethodsAllowlistTests.cs` 在全库 `NativeMethods.txt` 上硬禁 `SendInput`/`SetForegroundWindow`/`OpenClipboard`。
+- **决策（已隔离并保留待确认）**：Wave 2（Batch 12）已将全部 29 个 `[DllImport]` 与原生结构体从业务编排中剥离至独立边界文件 `src/PhantomWin.Worker/DirectInputNative.cs`，并在 `ArchitectureTests` 增加全仓原始 `[DllImport]/[LibraryImport]` 白名单门禁（仅允许 4 个已审批底层互操作文件）；如需进一步改走 CsWin32，需决策是否拆出独立受限 `PhantomWin.DirectInput` 程序集。
+
+## ADR-009：全局环境变量、通用 JSON 选项与脚本工具链 SSOT 归一
+- **背景**：6 个 `PHANTOMWIN_*` 环境变量、`%LOCALAPPDATA%\PhantomWin` 路径拼接、完全相同的 camelCase+枚举 `JsonSerializerOptions`、托管浏览器默认探测路径及 PowerShell 发布脚本辅助函数在多处重复定义。
+- **决策**：
+  - 在 `PhantomWin.Contracts` 增设 `Configuration/PhantomWinEnvironment.cs` 与 `Serialization/PhantomWinJsonOptions.cs`，各调用方保留既有公共常量别名指向权威定义以保持二进制/源码兼容；有特殊语义的 `AuditLogger`（`UnsafeRelaxedJsonEscaping`）、`CompactFormatter`（自定义转换器）与 `Flow.Contracts`（允许注释与尾随逗号）按 Deletion Test 保留各自专用实例。
+  - 在 `ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths()` 统一 Host 与 Chromium 启动器的默认浏览器探测顺序。
+  - 在 `scripts/lib/common.ps1` 收口 `.NET` PATH 探测、原子 UTF-8 无 BOM 写盘与 Worker 探针。
+- **可强制执行性**：由 `ArchitectureTests` 的 `SourceCode_EnforcesPhantomWinEnvironmentSingleSourceOfTruth`、`SourceCode_EnforcesCanonicalJsonSerializerOptions` 与缩窄后的 `SourceCode_EnforcesBrowserCatalogSingleSourceOfTruth` 机器锁定。
+
+## ADR-010：清零全部 5 项遗留底层超长文件豁免并收紧全仓天花板至 1,350 行
+- **背景**：Wave 1 收尾后仍有 5 个底层文件依赖 `LegacyFileLineWaivers`（`GuardMonitor.cs` 2,422L、`DirectInputFallback.cs` 1,800L、`WindowIdentityResolver.cs` 1,675L、`Win32ProcessBackend.cs` 1,646L、`UiaEngine.cs` 1,571L），且 `PhantomWinMcpTools.Flow.cs`（1,419L）贴近旧天花板 1,450L。
+- **决策**：
+  - **Guard**：拆为 `GuardWin32Probes.cs`（探针 + TTL 进程缓存）、`GuardObservationSession.cs`（会话状态机与 GUI 槽位封装）、`GuardMonitor.Sampler.cs`、`GuardMonitor.Dispatch.cs` 与 `GuardMonitor.cs`（735L）。
+  - **Core**：将 `WindowIdentityResolver` 拆为 4 个分片（主门面 540L、`Framework` 282L、`ChildHitTest` 589L、`Process` 291L），零薄转发且 54 处调用方零破坏。
+  - **Worker Tier4**：将 `DirectInputFallback` 拆为 `DirectInputNative.cs`、`DirectClipboardGuard.cs`、`DirectInputSynthesizer.cs` 与 `DirectInputFallback.cs`（862L），同步修正 `IsHwndPasswordStyle` 复用 `SecurityPrimitives.IsEditLikePasswordControl` 避免非 EDIT 控件误判。
+  - **Chromium Launch**：将 `Win32ProcessBackend` 拆为 `ChromiumProcessContracts.cs`、`LoopbackTcpOwnershipVerifier.cs` 与 `Win32ProcessBackend.cs`（733L），合并重复的可执行文件钉扎验签逻辑。
+  - **UIA**：将 `UiaEngine` 拆出独立深模块 `UiaOperationRouter.cs`（437L，全权封装双线程锁/槽位/逃生路由/后台刷新）与 `UiaEngine.PointProbe.cs`（570L），门面降至 621L。
+  - **Host Flow**：将 `Flow.cs` 中的流程契约、解析与收口辅助抽出至 `PhantomWinMcpTools.Flow.Contracts.cs`，使 `Flow.cs` 降至 ~1,019L。
+- **结果**：彻底删除 `LegacyFileLineWaivers`（0 豁免），全仓统一上限由 1,450L 收紧至 **1,350L**，并为 8 个已治理核心入口与门面设立独立严格上限。

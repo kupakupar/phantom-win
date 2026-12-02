@@ -236,29 +236,7 @@ internal static class ActInputNormalizerAndRouter
             return true;
         }
 
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-
-        string[] candidates =
-        [
-            Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(pf, "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            Path.Combine(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            Path.Combine(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            Path.Combine(localAppData, "Programs", "Opera", "opera.exe"),
-            Path.Combine(pf, "Opera", "opera.exe"),
-            Path.Combine(localAppData, "Vivaldi", "Application", "vivaldi.exe"),
-            Path.Combine(pf, "Vivaldi", "Application", "vivaldi.exe"),
-            Path.Combine(localAppData, "Chromium", "Application", "chromium.exe")
-        ];
-
-        foreach (string candidate in candidates)
+        foreach (string candidate in ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths())
         {
             if (!string.IsNullOrWhiteSpace(candidate) &&
                 File.Exists(candidate) &&

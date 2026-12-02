@@ -75,3 +75,34 @@
   4. `ArchitectureTests`：升级至 **15 项**（生产程序集反射断言仅存 2 套 `JsonSerializerContext`、`BrowserCatalog` 与 `ExecutableTrustValidator` 精确集合相等、9 项公开 MCP 工具属性与参数有序快照、宽化 Chromium/`ES_PASSWORD`/UIPI 检测），`scripts/gate.ps1` 增加快速架构门禁前置步与 `Test-Path` 守卫。
   5. `ShortcutAndLaunchTargetResolver`：补齐 `.msi/.msp/.appref-ms/.application/.settingcontent-ms/.library-ms/.jar/.py/.pyw` 文件关联拦截，删除 `ResolvedLaunchTarget.UseShellExecute` 死字段。
 - **全量终验**：`scripts/gate.ps1 -Milestone All` 全绿通过（Release 0 警告 0 错误，`ArchitectureTests 15/15`、`Unit 234/234`、`Win32Msg 47/47`、`Capture 30/30`、`Chromium 33/33`、`E2E 36/36`，合计 **380/380** 全通过）。
+
+---
+
+## Wave 2 架构深度降熵治理（分支 `refactor/arch-governance-wave2`，基线 `d012eb2`）
+
+### Wave 2 量化指标看板
+
+| 指标 | Wave 2 基线 (`d012eb2`) | Wave 2 当前 | 目标 |
+| --- | --- | --- | --- |
+| 遗留超长文件豁免数 (`LegacyFileLineWaivers`) | 5 | **0（已彻底删除）** | 0 |
+| 全仓 `src/*.cs` 最大单文件行数 | 2,422 | **1,333** | ≤ 1,350 |
+| `GuardMonitor.cs` 行数 | 2,422 | **735**（5 模块最大 735） | ≤ 850 |
+| `DirectInputFallback.cs` 行数 | 1,800 | **862**（4 模块最大 862） | ≤ 950 |
+| `WindowIdentityResolver.cs` 行数 | 1,675 | **540**（4 分片最大 589） | ≤ 650 |
+| `Win32ProcessBackend.cs` 行数 | 1,646 | **733**（3 模块最大 733） | ≤ 850 |
+| `UiaEngine.cs` 行数 | 1,571 | **621**（3 模块最大 621） | ≤ 750 |
+| `PhantomWinMcpTools.Flow.cs` 行数 | 1,419 | **~1,019**（+ `Flow.Contracts.cs`） | ≤ 1,350 |
+| `PHANTOMWIN_*` 环境变量散落定义文件数 | 6 | **1（`PhantomWinEnvironment`）** | 1 |
+| 通用 camelCase JSON 选项重复构造处 | 5 | **1（`PhantomWinJsonOptions`）** | 1 |
+| 托管浏览器默认路径探测表重复处 | 2 | **1（`ExecutableTrustValidator`）** | 1 |
+| 可执行架构防回归测试数 (`ArchitectureTests`) | 15 | **18** | ≥ 18 |
+
+### Wave 2 批次执行记录
+
+- **Batch 9 (`44f136d`) — 全局配置、JSON 选项与脚本工具链 SSOT（T9）**：新增 `PhantomWinEnvironment.cs`、`PhantomWinJsonOptions.cs`、`scripts/lib/common.ps1`，完成 6 个生产类与 4 个脚本迁移及单测补充。
+- **Batch 10 (`0eae461`) — 深度拆解 `GuardMonitor.cs`（T10）**：拆出 `GuardWin32Probes.cs`（含 TTL 进程缓存）、`GuardObservationSession.cs`、`GuardMonitor.Sampler.cs`、`GuardMonitor.Dispatch.cs`，主文件 2,422L → 735L，`GuardTests` + `V2GuardAndCacheTests` + `ArchitectureTests` 32/32 通过。
+- **Batch 11 (`4d68ea3`) — 深度拆解 `WindowIdentityResolver.cs`（T11）**：拆为 4 个分片（主门面 540L、`Framework` 282L、`ChildHitTest` 589L、`Process` 291L），`IdentityTests` + `ArchitectureTests` 27/27、`Win32Msg` 47/47 通过。
+- **Batch 12 (`bae70dd`) — 深度拆解 `DirectInputFallback.cs`（T12）**：拆出 `DirectInputNative.cs`、`DirectClipboardGuard.cs`、`DirectInputSynthesizer.cs`，主文件 1,800L → 862L，修正 `IsHwndPasswordStyle` 复用 `SecurityPrimitives.IsEditLikePasswordControl` 并合并重复 `AttachThreadInput` 与滚轮轴发送逻辑，`V3/V4/Allowlist/Architecture` 49/49 通过。
+- **Batch 13 (`babeceb`) — 深度拆解 `Win32ProcessBackend.cs`（T13）**：拆出 `ChromiumProcessContracts.cs` 与 `LoopbackTcpOwnershipVerifier.cs`，收敛重复可执行文件验签钉扎逻辑，主文件 1,646L → 733L，`Chromium` 33/33 通过。
+- **Batch 14 (`fe93e71`) — 深度拆解 `UiaEngine.cs`（T14）**：拆出独立深模块 `UiaOperationRouter.cs`（437L）与 `UiaEngine.PointProbe.cs`（570L），门面 1,571L → 621L，`UiaTests` + `ArchitectureTests` 49/49 通过，全部 5 项遗留文件豁免清零。
+- **Batch 15 — 精简 `Flow.cs`、统一浏览器默认路径探测、零豁免门禁升级与文档同步（T15）**：抽出 `PhantomWinMcpTools.Flow.Contracts.cs`（`Flow.cs` 降至 1,019L），统一 `ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths()`，`ArchitectureTests` 升级至 18 项（删除 `LegacyFileLineWaivers`，统一天花板 1,350L + 8 项核心模块严格上限 + 环境变量/JSON 选项/P/Invoke 边界三项新守卫）。

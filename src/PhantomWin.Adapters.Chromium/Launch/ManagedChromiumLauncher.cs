@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using PhantomWin.Adapters.Chromium.Cdp;
 using PhantomWin.Contracts.Errors;
+using PhantomWin.Core.Identity;
 
 namespace PhantomWin.Adapters.Chromium.Launch;
 
@@ -342,17 +343,7 @@ public sealed class ManagedChromiumLauncher
             return Path.GetFullPath(explicitPath.Trim());
         }
 
-        string?[] candidates =
-        [
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "Edge", "Application", "msedge.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Google", "Chrome", "Application", "chrome.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "Application", "chrome.exe")
-        ];
-
-        foreach (string? candidate in candidates)
+        foreach (string candidate in ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths())
         {
             if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
             {

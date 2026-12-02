@@ -89,12 +89,16 @@ flowchart TD
 
 ---
 
-## 4. 治理后收敛架构（Batch 1–8 终态）
+## 4. 治理后收敛架构（Wave 1 + Wave 2 终态）
 
 ### 新增权威 SSOT 与深模块清单
-- **Contracts SSOT**：`src/PhantomWin.Contracts/Identity/FrameworkClassification.cs`（`WindowFrameworkExtensions`、`BrowserCatalog`、`ExecutionTiers`）、`src/PhantomWin.Contracts/Ipc/IpcProtocol.cs`（统一全部 7 组视觉/OCR/SoM IPC 契约，唯一 `PhantomWinJsonContext`）。
-- **Core 安全原语 SSOT**：`src/PhantomWin.Core/Identity/SecurityPrimitives.cs`（UIPI fail-closed、`ES_PASSWORD`、UWP `ContentHwnd` 有效显示与防截屏态）。
-- **Worker 清晰模块边界**：`Program.cs`（374 行纯入口）、`WorkerIpcDispatcher.cs`（295 行）、`WorkerBgraDeltaCache.cs`（110 行，64 MiB 字节预算）、`VisionObservationService.cs`（1,065 行）、`ActionExecutionRouter.cs`（958 行，含 P1-1 防重复派发守卫）、`Browser/` 下 5 个模块（`BrowserDomScripts.cs` + `BrowserHostService.{cs,Preflight.cs,Execute.cs,CdpHelpers.cs}`，最大 1,106 行）。
-- **Host MCP 清晰模块边界**：独立领域类 `McpToolDtos.cs`、`GuardEventClassifier.cs`（已清零死代码冲突分支）、`ActInputNormalizerAndRouter.cs`、`ShortcutAndLaunchTargetResolver.cs`（含 P1-5 高危扩展名补齐）；`PhantomWinMcpTools` 按 9 大能力域收敛为 9 个局部文件（核心门面 480 行，全部 ≤ 1,350 行）。
-- **Win32Msg 统一前置安全与按键释放**：`BackgroundCoordinateTargetValidator.cs` 统一双坐标派发器 14 步前置校验；`ExtendedBackgroundInputDispatcher.ExecuteMouseSequence` 统一按下-抬起补偿作用域与超时 `Dispatched=true` 语义（覆盖 `Click / RightClick / MiddleClick / DoubleClick / Drag` 与 `ClickAtFramePointExtended`）。
-- **机器可执行门禁**：`tests/PhantomWin.Tests.Unit/ArchitectureTests.cs`（15 项防回归检查）+ `scripts/gate.ps1 -Milestone V4 / All`。
+- **Contracts SSOT**：`src/PhantomWin.Contracts/Identity/FrameworkClassification.cs`（`WindowFrameworkExtensions`、`BrowserCatalog`、`ExecutionTiers`）、`src/PhantomWin.Contracts/Ipc/IpcProtocol.cs`（统一全部 7 组视觉/OCR/SoM IPC 契约，唯一 `PhantomWinJsonContext`）、`src/PhantomWin.Contracts/Configuration/PhantomWinEnvironment.cs`（6 项 `PHANTOMWIN_*` 环境变量与默认 AppData 路径解析）、`src/PhantomWin.Contracts/Serialization/PhantomWinJsonOptions.cs`（通用 camelCase + 枚举 JSON 序列化选项）。
+- **Core 清晰边界与安全原语 SSOT**：`src/PhantomWin.Core/Identity/SecurityPrimitives.cs`（UIPI fail-closed、`ES_PASSWORD`、UWP `ContentHwnd` 有效显示与防截屏态）；`ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths()` 统一 Host 与 Chromium 启动器默认浏览器探测序列；`WindowIdentityResolver` 拆为 4 个职责清晰分片（主门面 540L、`Framework` 282L、`ChildHitTest` 589L、`Process` 291L）。
+- **Guard 清晰边界**：`GuardMonitor`（2,422L → 735L）拆为独立只读探针与进程缓存 `GuardWin32Probes.cs`（281L）、会话状态机 `GuardObservationSession.cs`（402L）、采样循环 `GuardMonitor.Sampler.cs`（494L）与分发判责 `GuardMonitor.Dispatch.cs`（566L）。
+- **UIA 清晰边界**：`UiaEngine`（1,571L → 621L）拆出独立双线程调度路由器 `UiaOperationRouter.cs`（437L）与点位探测匹配分片 `UiaEngine.PointProbe.cs`（570L）。
+- **Chromium 启动器清晰边界**：`Win32ProcessBackend.cs`（1,646L → 733L）拆出进程契约 `ChromiumProcessContracts.cs`（196L）与回环 TCP 属主校验器 `LoopbackTcpOwnershipVerifier.cs`（727L），收敛重复可执行文件验签钉扎逻辑。
+- **Worker 清晰模块边界**：`Program.cs`（374L 纯入口）、`WorkerIpcDispatcher.cs`（295L）、`WorkerBgraDeltaCache.cs`（110L，64 MiB 字节预算）、`VisionObservationService.cs`（1,065L）、`ActionExecutionRouter.cs`（955L，含 P1-1 防重复派发守卫）；Tier4 直达通道 `DirectInputFallback`（1,800L → 862L）拆出 `DirectInputNative.cs`（245L 互操作隔离边界）、`DirectClipboardGuard.cs`（243L）与 `DirectInputSynthesizer.cs`（442L）；`Browser/` 下 5 个模块（`BrowserDomScripts.cs` + `BrowserHostService.{cs,Preflight.cs,Execute.cs,CdpHelpers.cs}`，最大 1,106L）。
+- **Host MCP 清晰模块边界**：独立领域类 `McpToolDtos.cs`、`GuardEventClassifier.cs`、`ActInputNormalizerAndRouter.cs`、`ShortcutAndLaunchTargetResolver.cs`；`PhantomWinMcpTools` 按能力域收敛为 10 个局部文件（核心门面 480L，`Flow.cs` 抽离 `Flow.Contracts.cs` 后降至 ~1,019L，全仓最大文件 1,333L）。
+- **Win32Msg 统一前置安全与按键释放**：`BackgroundCoordinateTargetValidator.cs` 统一双坐标派发器 14 步前置校验；`ExtendedBackgroundInputDispatcher.ExecuteMouseSequence` 统一按下-抬起补偿作用域与超时 `Dispatched=true` 语义。
+- **脚本工具链 SSOT**：`scripts/lib/common.ps1` 统一 `.NET` PATH 探测、UTF-8 无 BOM 原子落盘与 Worker 二进制就绪探针，复用于 `gate.ps1`、`publish-plugin.ps1`、`release-pack.ps1` 与 `release-sign.ps1`。
+- **机器可执行门禁**：`tests/PhantomWin.Tests.Unit/ArchitectureTests.cs`（**18 项防回归检查，全仓零文件豁免，统一 ≤ 1,350L + 8 项核心模块严格上限**）+ `scripts/gate.ps1 -Milestone V4 / All`。

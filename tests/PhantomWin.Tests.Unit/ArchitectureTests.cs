@@ -15,18 +15,21 @@ namespace PhantomWin.Tests.Unit;
 
 public sealed class ArchitectureTests
 {
-    private const int DefaultMaxSourceFileLines = 1450;
+    private const int DefaultMaxSourceFileLines = 1350;
 
     /// <summary>
-    /// 尚未进入二期拆分的遗留底层核心文件棘轮上限（只允许缩减，严禁继续膨胀）。
+    /// 已深度治理的核心入口与底层门面文件严格棘轮上限（全仓零遗留豁免，严禁再次膨胀为上帝文件）。
     /// </summary>
-    private static readonly Dictionary<string, int> LegacyFileLineWaivers = new(StringComparer.OrdinalIgnoreCase);
-
-    private static readonly Dictionary<string, int> StrictEntrypointLineCeilings = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, int> StrictCoreModuleLineCeilings = new(StringComparer.OrdinalIgnoreCase)
     {
         ["PhantomWin.Worker/Program.cs"] = 400,
         ["PhantomWin.Host/Tools/PhantomWinMcpTools.cs"] = 600,
-        ["PhantomWin.Worker/Browser/BrowserHostService.cs"] = 700
+        ["PhantomWin.Worker/Browser/BrowserHostService.cs"] = 700,
+        ["PhantomWin.Guard/GuardMonitor.cs"] = 850,
+        ["PhantomWin.Core/Identity/WindowIdentityResolver.cs"] = 650,
+        ["PhantomWin.Worker/DirectInputFallback.cs"] = 950,
+        ["PhantomWin.Adapters.Chromium/Launch/Win32ProcessBackend.cs"] = 850,
+        ["PhantomWin.Uia/UiaEngine.cs"] = 750
     };
 
     [Fact]
@@ -310,9 +313,7 @@ public sealed class ArchitectureTests
         var allowedPathProbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "PhantomWin.Contracts/Identity/FrameworkClassification.cs",
-            "PhantomWin.Core/Identity/ExecutableTrustValidator.cs",
-            "PhantomWin.Host/Tools/ActInputNormalizerAndRouter.cs",
-            "PhantomWin.Adapters.Chromium/Launch/ManagedChromiumLauncher.cs"
+            "PhantomWin.Core/Identity/ExecutableTrustValidator.cs"
         };
 
         var violations = new List<string>();
@@ -439,6 +440,99 @@ public sealed class ArchitectureTests
     }
 
     [Fact]
+    public void SourceCode_EnforcesPhantomWinEnvironmentSingleSourceOfTruth()
+    {
+        var rawEnvLiteral = new Regex(@"""PHANTOMWIN_[A-Z0-9_]+""", RegexOptions.Compiled);
+        var rawAppDataCombine = new Regex(
+            @"SpecialFolder\.(?:Local)?ApplicationData[^\n;]*""PhantomWin""",
+            RegexOptions.Compiled);
+
+        var violations = new List<string>();
+        foreach (var (relPath, content) in EnumerateSrcCSharpFiles())
+        {
+            if (relPath.Equals("PhantomWin.Contracts/Configuration/PhantomWinEnvironment.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string codeOnly = StripSingleLineComments(content);
+            if (rawEnvLiteral.IsMatch(codeOnly))
+            {
+                violations.Add($"{relPath} 硬编码了 PHANTOMWIN_* 环境变量字面量，请统一引用 PhantomWinEnvironment 常量。");
+            }
+
+            if (rawAppDataCombine.IsMatch(codeOnly))
+            {
+                violations.Add($"{relPath} 手工拼接了 AppData/PhantomWin 目录，请统一调用 PhantomWinEnvironment 路径解析辅助方法。");
+            }
+        }
+
+        Assert.True(violations.Count == 0, string.Join(Environment.NewLine, violations));
+    }
+
+    [Fact]
+    public void SourceCode_EnforcesCanonicalJsonSerializerOptions()
+    {
+        var allowedSpecializedOptionFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "PhantomWin.Contracts/Serialization/PhantomWinJsonOptions.cs",
+            "PhantomWin.Host/Audit/AuditLogger.cs",
+            "PhantomWin.Host/Tools/CompactFormatter.cs",
+            "PhantomWin.Host/Tools/PhantomWinMcpTools.Flow.Contracts.cs"
+        };
+        var adHocJsonOptions = new Regex(
+            @"(?:new\s+JsonSerializerOptions\b|JsonSerializerOptions\s+\w+\s*=\s*new\s*\(\s*\))",
+            RegexOptions.Compiled);
+
+        var violations = new List<string>();
+        foreach (var (relPath, content) in EnumerateSrcCSharpFiles())
+        {
+            if (allowedSpecializedOptionFiles.Contains(relPath))
+            {
+                continue;
+            }
+
+            string codeOnly = StripSingleLineComments(content);
+            if (adHocJsonOptions.IsMatch(codeOnly))
+            {
+                violations.Add($"{relPath} 构造了零散 JsonSerializerOptions，请统一复用 PhantomWinJsonOptions。");
+            }
+        }
+
+        Assert.True(violations.Count == 0, string.Join(Environment.NewLine, violations));
+    }
+
+    [Fact]
+    public void SourceCode_RestrictsRawNativeImportsToApprovedInteropBoundaryFiles()
+    {
+        var approvedInteropFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "PhantomWin.Worker/DirectInputNative.cs",
+            "PhantomWin.Capture/D3D11DeviceHost.cs",
+            "PhantomWin.Core/Identity/ExecutableTrustValidator.cs",
+            "PhantomWin.Adapters.Chromium/Launch/LoopbackTcpOwnershipVerifier.cs"
+        };
+        var rawImportAttr = new Regex(@"\[(?:DllImport|LibraryImport)\s*\(", RegexOptions.Compiled);
+
+        var violations = new List<string>();
+        foreach (var (relPath, content) in EnumerateSrcCSharpFiles())
+        {
+            if (approvedInteropFiles.Contains(relPath))
+            {
+                continue;
+            }
+
+            string codeOnly = StripSingleLineComments(content);
+            if (rawImportAttr.IsMatch(codeOnly))
+            {
+                violations.Add($"{relPath} 引入了未经批准的原始 [DllImport]/[LibraryImport]，请优先使用受控 CsWin32 NativeMethods.txt 或隔离在已审批互操作边界文件内。");
+            }
+        }
+
+        Assert.True(violations.Count == 0, string.Join(Environment.NewLine, violations));
+    }
+
+    [Fact]
     public void SourceCode_EnforcesFileSizeAndGodFileRegressionCeilings()
     {
         var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -449,32 +543,28 @@ public sealed class ArchitectureTests
             seenFiles.Add(relPath);
             int lineCount = content.Split('\n').Length;
 
-            if (StrictEntrypointLineCeilings.TryGetValue(relPath, out int strictCeiling))
+            if (StrictCoreModuleLineCeilings.TryGetValue(relPath, out int strictCeiling))
             {
                 if (lineCount > strictCeiling)
                 {
-                    violations.Add($"{relPath} 行数={lineCount} 超出核心入口上限 ({strictCeiling})。");
+                    violations.Add($"{relPath} 行数={lineCount} 超出核心模块严格上限 ({strictCeiling})。");
                 }
 
                 continue;
             }
 
-            int ceiling = LegacyFileLineWaivers.TryGetValue(relPath, out int legacyLimit)
-                ? legacyLimit
-                : DefaultMaxSourceFileLines;
-
-            if (lineCount > ceiling)
+            if (lineCount > DefaultMaxSourceFileLines)
             {
-                violations.Add($"{relPath} 行数={lineCount} 超出上限 ({ceiling})，请按职责拆分为高内聚模块。");
+                violations.Add($"{relPath} 行数={lineCount} 超出全仓零豁免上限 ({DefaultMaxSourceFileLines})，请按职责拆分为高内聚模块。");
             }
         }
 
-        // 确保遗留豁免清单不存在已删除或过期的僵尸条目
-        foreach (string waived in LegacyFileLineWaivers.Keys)
+        // 确保严格棘轮清单中不存在已删除或改名的僵尸路径
+        foreach (string tracked in StrictCoreModuleLineCeilings.Keys)
         {
-            if (!seenFiles.Contains(waived))
+            if (!seenFiles.Contains(tracked))
             {
-                violations.Add($"遗留豁免文件 '{waived}' 已不存在，请从 LegacyFileLineWaivers 中移除。");
+                violations.Add($"核心棘轮文件 '{tracked}' 已不存在，请同步更新 StrictCoreModuleLineCeilings。");
             }
         }
 

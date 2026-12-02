@@ -31,15 +31,31 @@
   - 闭环全部 5 项 P1 问题（P1-1 Tier2 已派发/守卫/超时禁回退 Tier4、P1-2 全鼠标动作按下/超时补偿释放与 `Dispatched=true`、P1-3 删除 `GuardEventClassifier` 冲突死代码、P1-4 强化 `ArchitectureTests` 至 15 项含 9 工具参数快照与反射唯一上下文校验、P1-5 补齐 `launch_app` `.msi/.msp/.jar/.py/.appref-ms` 等扩展名拦截并删除死字段 `UseShellExecute`）及多项 P2 小修
   - 通过 `scripts/gate.ps1 -Milestone All` 全量终验（380/380 全绿，0 警告 0 错误）
 
+- [x] **T9（Batch 9）：全局配置、序列化选项与脚本工具链 SSOT 归一**
+  - 建 `PhantomWin.Contracts/Configuration/PhantomWinEnvironment.cs` 与 `Serialization/PhantomWinJsonOptions.cs`，迁移 6 个生产类并删除重复解析函数
+  - 建 `scripts/lib/common.ps1`，统一 `gate.ps1`、`publish-plugin.ps1`、`release-pack.ps1`、`release-sign.ps1` 的 `.NET` PATH、原子 UTF-8 落盘与 Worker 探针
+- [x] **T10（Batch 10）：深度拆解 `GuardMonitor.cs`（2,422 行 → 735 行）**
+  - 抽出 `GuardWin32Probes.cs`（探针 + TTL 进程缓存）、`GuardObservationSession.cs`（会话状态机）、`GuardMonitor.Sampler.cs`、`GuardMonitor.Dispatch.cs` 并移除其行长豁免
+- [x] **T11（Batch 11）：深度拆解 `WindowIdentityResolver.cs`（1,675 行 → 540 行）**
+  - 按窗口主干、`Framework`、`ChildHitTest`、`Process` 四分片收敛，保持 54 处调用方与 `Win32ChildControlInfo` 零破坏并移除其行长豁免
+- [x] **T12（Batch 12）：深度拆解 `DirectInputFallback.cs`（1,800 行 → 862 行）**
+  - 抽出 `DirectInputNative.cs`、`DirectClipboardGuard.cs`、`DirectInputSynthesizer.cs`，直连迁移单测且零薄转发，修正 `IsHwndPasswordStyle` 非 EDIT 控件误判并合并重复线程附着与滚轮逻辑
+- [x] **T13（Batch 13）：深度拆解 `Win32ProcessBackend.cs`（1,646 行 → 733 行）**
+  - 抽出 `ChromiumProcessContracts.cs` 与 `LoopbackTcpOwnershipVerifier.cs`，收敛重复浏览器验签钉扎逻辑并直连迁移单测
+- [x] **T14（Batch 14）：深度拆解 `UiaEngine.cs`（1,571 行 → 621 行）并清零全部遗留文件豁免**
+  - 抽出独立深模块 `UiaOperationRouter.cs` 与 `UiaEngine.PointProbe.cs`，合并重复空 RuntimeId 匹配循环，全仓 `LegacyFileLineWaivers` 归零
+- [x] **T15（Batch 15）：精简 `Flow.cs`、统一浏览器路径探测 SSOT 并强化 18 项架构门禁**
+  - 抽出 `PhantomWinMcpTools.Flow.Contracts.cs`（`Flow.cs` 1,419L → ~1,019L）；统一 `ExecutableTrustValidator.GetDefaultManagedBrowserCandidatePaths()`；彻底删除 `LegacyFileLineWaivers`，全仓上限收紧至 1,350L，新增环境变量/JSON 选项/原始 P/Invoke 边界三项机器门禁
+- [/] **T16（Batch 16）：Wave 2 独立只读复审 + 缺陷闭环 + `gate.ps1 -Milestone All` 全量终验**
+
 ## 待确认项（需产品/重大架构决策，不阻塞自主治理）
 
-- [?] **D-1：`refactor/arch-governance` 合并回 `main` 与本地插件重装时机**
-  - 当前全部重构在隔离 worktree `<worktree>` 分支进行，原 `<repo-root>` 工作区保持原样未动，待用户审阅 `git log 5b65f24..HEAD` 后决定是否合并及发布覆盖本机插件。
-- [?] **D-2：`DirectInputFallback.cs` 29 个 `[DllImport]` 是否独立拆工程接入 CsWin32**
-  - 详见 ADR-008：当前为维持 `NativeMethodsAllowlistTests` 全局硬禁守卫未改动；若希望全仓库零手工 `[DllImport]`，需决策是否拆出受限 `PhantomWin.DirectInput` 工程并加显式白名单。
+- [x] **D-1（Wave 1 已合并发版 `v1.0.0`）**；新增 **D-6：`refactor/arch-governance-wave2` 合并回 `main` 与发版时机**
+  - 当前 Wave 2 全部重构在隔离 worktree `<worktree>` 分支 `refactor/arch-governance-wave2` 完成，原主工作区 `<repo-root>` 保持 `main` 未动，待用户审阅后决定是否合并与推送。
+- [?] **D-2：`DirectInputNative.cs` 29 个 `[DllImport]` 是否独立拆工程接入 CsWin32**
+  - 详见 ADR-008：Wave 2 已完成物理隔离并接入全仓 P/Invoke 边界门禁；若希望全仓库零手工 `[DllImport]`，需决策是否拆出受限 `PhantomWin.DirectInput` 工程并加显式白名单。
 - [?] **D-3：V4.2 `playbook` 过程记忆引擎上线（带 `in`/`ifWindow` 作用域与显式保存）**
-  - 属于新增产品功能与持久化格式决策，按 Claude 终审建议在本次降熵治理闭环后单独实施。
-- [?] **D-4：`GuardMonitor.cs`（2,422 行）与 `Win32ProcessBackend.cs`（1,646 行）深度拆解优先级**
-  - 二者属 M1/M3 强稳定性核心底层模块，若当前 8 批收敛后预算充裕或后续进入 M4 迭代可列为第二阶段拆分目标。
+  - 属于新增产品功能与持久化格式决策，独立于本次降熵治理。
+- [x] **D-4：`GuardMonitor.cs` 与 `Win32ProcessBackend.cs` 深度拆解**（已在 Wave 2 Batch 10–14 连同其余 3 项豁免全部完成闭环）
 - [?] **D-5：`PhantomWin.Tests.Ocr` 既有跨块切词偶发抖动用例**
   - `RecognizeDetailedAsync_OversizedImageTiling_MergesCrossTileTextAndDeduplicatesOverlaps` 在 Windows 11 26100 WinRT OCR 引擎上存在偶发 `"跨块文文本"` 重叠字去重边界抖动，需单独评估是否调整去重容差（属 OCR 算法行为变更）。

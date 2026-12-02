@@ -51,6 +51,35 @@ public static partial class ExecutableTrustValidator
     /// <summary>受信任签名规则表覆盖的托管浏览器可执行文件名集合（用于架构一致性校验）。</summary>
     public static IReadOnlyCollection<string> ApprovedManagedBrowserExeNames => ApprovedBrowserRulesByExe.Keys;
 
+    /// <summary>
+    /// 按固定优先级返回 Windows 标准安装目录下的受管 Chromium 族浏览器候选路径（Edge → Chrome → Brave → Opera → Vivaldi → Chromium）。
+    /// 供 Host 预检与 Chromium 启动器共用，确保浏览器探测顺序与目录集合拥有唯一权威来源。
+    /// </summary>
+    public static string[] GetDefaultManagedBrowserCandidatePaths()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+        return
+        [
+            Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+            Path.Combine(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
+            Path.Combine(pf, "Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            Path.Combine(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            Path.Combine(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            Path.Combine(localAppData, "Programs", "Opera", "opera.exe"),
+            Path.Combine(pf, "Opera", "opera.exe"),
+            Path.Combine(localAppData, "Vivaldi", "Application", "vivaldi.exe"),
+            Path.Combine(pf, "Vivaldi", "Application", "vivaldi.exe"),
+            Path.Combine(localAppData, "Chromium", "Application", "chromium.exe")
+        ];
+    }
+
     public static ExecutableTrustDecision ValidateManagedBrowserExecutable(
         string? executablePath,
         bool requireStandardInstallLocation = true)
