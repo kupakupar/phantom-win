@@ -41,7 +41,8 @@ function Write-Utf8FileAtomic {
         }
 
         if (Test-Path -LiteralPath $TargetPath) {
-            $bakPath = if ($KeepBackup) { "$TargetPath.bak" } else { $null }
+            # PowerShell 会将 $null 转为 "" 传给 .NET string 形参，必须使用 [NullString]::Value 传入真正的 null
+            $bakPath = if ($KeepBackup) { "$TargetPath.bak" } else { [NullString]::Value }
             [System.IO.File]::Replace($tmpPath, $TargetPath, $bakPath, $true)
         } else {
             [System.IO.File]::Move($tmpPath, $TargetPath)
