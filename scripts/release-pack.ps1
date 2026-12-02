@@ -10,12 +10,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-
-$dotnetRoot = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet"
-if (Test-Path $dotnetRoot) {
-    $env:DOTNET_ROOT = $dotnetRoot
-    $env:PATH = "$dotnetRoot;$env:PATH"
-}
+. (Join-Path $PSScriptRoot "lib\common.ps1")
+[void](Initialize-PhantomWinDotNetPath)
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -70,38 +66,7 @@ $distHostExe = Join-Path $distBinDir "PhantomWin.Host.exe"
 
 # 2. 在打包前对候选二进制执行激活门禁探针（清空 PHANTOMWIN_WORKER_PATH、严格绑定同目录 Worker）
 if (-not $SkipProbe) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $distHostExe
-    $psi.Arguments = "--probe-worker"
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.WorkingDirectory = $distBinDir
-    [void]$psi.Environment.Remove("PHANTOMWIN_WORKER_PATH")
-    $psi.Environment["PHANTOMWIN_STRICT_SIBLING_WORKER"] = "1"
-
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit(15000)) {
-            try { $proc.Kill($true) } catch {}
-            throw "Release candidate --probe-worker timed out."
-        }
-        $stdout = $outTask.GetAwaiter().GetResult().Trim()
-        $stderr = $errTask.GetAwaiter().GetResult().Trim()
-        if ($proc.ExitCode -ne 0) {
-            throw "Release candidate --probe-worker failed (exit=$($proc.ExitCode)): $stderr"
-        }
-        $probe = $stdout | ConvertFrom-Json
-        if (-not $probe.ok -or $probe.hostVersion -ne $infoVersion -or $probe.workerVersion -ne $infoVersion) {
-            throw "Release candidate probe identity mismatch: $stdout"
-        }
-        Write-Host "Release candidate activation probe PASSED: v$($probe.hostVersion), ipc=$($probe.ipcProtocolVersion)"
-    } finally {
-        $proc.Dispose()
-    }
+    [void](Invoke-PhantomWinWorkerProbe -CandidateHostExe $distHostExe -ExpectedVersion $infoVersion -TimeoutMs 15000)
 }
 
 # 3. 构造干净无本机路径的发布暂存目录（移除本机 mcp_config.json，改由更新器/安装脚本按目标机器生成）
@@ -153,8 +118,6 @@ try {
 
 Remove-Item -Recurse -Force $payloadRoot
 
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
 $fileIndexName = "files.sha256.json"
 $fileIndexPath = Join-Path $OutputDir $fileIndexName
 $fileIndexDoc = [ordered]@{
@@ -163,7 +126,7 @@ $fileIndexDoc = [ordered]@{
     tag           = $Tag
     files         = @($fileEntries)
 }
-[System.IO.File]::WriteAllText($fileIndexPath, ($fileIndexDoc | ConvertTo-Json -Depth 6), $utf8NoBom)
+Write-Utf8FileAtomic -TargetPath $fileIndexPath -Content ($fileIndexDoc | ConvertTo-Json -Depth 6)
 
 $zipBytes = (Get-Item $zipPath).Length
 $zipSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -195,7 +158,7 @@ $manifestDoc = [ordered]@{
         }
     )
 }
-[System.IO.File]::WriteAllText($manifestPath, ($manifestDoc | ConvertTo-Json -Depth 8), $utf8NoBom)
+Write-Utf8FileAtomic -TargetPath $manifestPath -Content ($manifestDoc | ConvertTo-Json -Depth 8)
 
 $manifestSha256 = (Get-FileHash -Path $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $sumsContent = @(
@@ -203,7 +166,7 @@ $sumsContent = @(
     "$fileIndexSha256  $fileIndexName"
     "$manifestSha256  manifest.json"
 ) -join "`n"
-[System.IO.File]::WriteAllText((Join-Path $OutputDir "SHA256SUMS.txt"), ($sumsContent + "`n"), $utf8NoBom)
+Write-Utf8FileAtomic -TargetPath (Join-Path $OutputDir "SHA256SUMS.txt") -Content ($sumsContent + "`n")
 
 Write-Host "Release stage ready in: $OutputDir"
 Write-Host "  ZIP:      $zipName ($zipBytes bytes, sha256=$zipSha256)"

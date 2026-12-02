@@ -8,12 +8,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-
-$dotnetRoot = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet"
-if (Test-Path $dotnetRoot) {
-    $env:DOTNET_ROOT = $dotnetRoot
-    $env:PATH = "$dotnetRoot;$env:PATH"
-}
+. (Join-Path $PSScriptRoot "lib\common.ps1")
+$dotnetRoot = Initialize-PhantomWinDotNetPath
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $pluginManifestPath = Join-Path $repoRoot "plugin\plugin.json"
@@ -94,38 +90,6 @@ Copy-Item (Join-Path $repoRoot "plugin\rules\AGENTS.md") (Join-Path $distPluginD
 New-Item -ItemType Directory -Path (Join-Path $distPluginDir "skills\phantom-win") -Force | Out-Null
 Copy-Item (Join-Path $repoRoot "plugin\skills\phantom-win\SKILL.md") (Join-Path $distPluginDir "skills\phantom-win\SKILL.md") -Force
 
-function Write-Utf8FileAtomic([string]$targetPath, [string]$content, [bool]$keepBackup = $false) {
-    $parentDir = Split-Path -Path $targetPath -Parent
-    if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
-        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
-    }
-
-    $tmpPath = "$targetPath.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8)).tmp"
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $bytes = $utf8NoBom.GetBytes($content)
-    try {
-        $fs = [System.IO.File]::Open($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        try {
-            $fs.Write($bytes, 0, $bytes.Length)
-            $fs.Flush($true)
-        } finally {
-            $fs.Dispose()
-        }
-
-        if ($keepBackup -and (Test-Path $targetPath)) {
-            $bakPath = "$targetPath.bak"
-            [System.IO.File]::Replace($tmpPath, $targetPath, $bakPath, $true)
-        } else {
-            [System.IO.File]::Move($tmpPath, $targetPath, $true)
-        }
-    } catch {
-        if (Test-Path $tmpPath) {
-            Remove-Item -Force $tmpPath -ErrorAction SilentlyContinue
-        }
-        throw
-    }
-}
-
 function Write-PluginMcpConfigAtomic([string]$targetDir, [string]$resolvedHostExe, [string]$dotnetRootPath, [bool]$keepBackup = $false) {
     $configPath = Join-Path $targetDir "mcp_config.json"
     $rootMap = [ordered]@{}
@@ -177,52 +141,7 @@ function Write-PluginMcpConfigAtomic([string]$targetDir, [string]$resolvedHostEx
     $rootMap["mcpServers"] = $serversMap
 
     $json = $rootMap | ConvertTo-Json -Depth 10
-    Write-Utf8FileAtomic -targetPath $configPath -content $json -keepBackup $keepBackup
-}
-
-function Invoke-CandidateWorkerProbe([string]$candidateHostExe, [string]$expectedVersion) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $candidateHostExe
-    $psi.Arguments = "--probe-worker"
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.WorkingDirectory = Split-Path -Path $candidateHostExe -Parent
-    [void]$psi.Environment.Remove("PHANTOMWIN_WORKER_PATH")
-    $psi.Environment["PHANTOMWIN_STRICT_SIBLING_WORKER"] = "1"
-
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    if ($null -eq $proc) {
-        throw "Failed to launch candidate host probe: $candidateHostExe"
-    }
-    try {
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit(12000)) {
-            try { $proc.Kill($true) } catch {}
-            throw "Candidate host --probe-worker timed out after 12s."
-        }
-        $stdout = $stdoutTask.GetAwaiter().GetResult().Trim()
-        $stderr = $stderrTask.GetAwaiter().GetResult().Trim()
-        if ($proc.ExitCode -ne 0) {
-            throw "Candidate host --probe-worker failed (exit=$($proc.ExitCode)): $stderr"
-        }
-        $probe = $stdout | ConvertFrom-Json
-        if (-not $probe.ok) {
-            throw "Candidate host probe returned ok=false: $stdout"
-        }
-        if ($probe.hostVersion -ne $expectedVersion -or $probe.workerVersion -ne $expectedVersion) {
-            throw "Probe version mismatch: expected=$expectedVersion, host=$($probe.hostVersion), worker=$($probe.workerVersion)"
-        }
-        $expectedWorker = Join-Path (Split-Path -Path $candidateHostExe -Parent) "PhantomWin.Worker.exe"
-        if (-not [string]::Equals([System.IO.Path]::GetFullPath($probe.workerPath), [System.IO.Path]::GetFullPath($expectedWorker), [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Probe loaded unexpected worker path: $($probe.workerPath) (expected: $expectedWorker)"
-        }
-        Write-Host "Activation probe OK: host/worker v$($probe.hostVersion), ipc v$($probe.ipcProtocolVersion), pid=$($probe.workerPid)"
-    } finally {
-        $proc.Dispose()
-    }
+    Write-Utf8FileAtomic -TargetPath $configPath -Content $json -KeepBackup $keepBackup
 }
 
 Write-PluginMcpConfigAtomic -targetDir $distPluginDir -resolvedHostExe $hostExePath -dotnetRootPath $dotnetRoot -keepBackup $false
@@ -280,7 +199,7 @@ if ($Install) {
     $installedHostExe = Join-Path $targetBinDir "PhantomWin.Host.exe"
     if (-not $SkipProbe) {
         try {
-            Invoke-CandidateWorkerProbe -candidateHostExe $installedHostExe -expectedVersion $resolvedInfoVersion
+            [void](Invoke-PhantomWinWorkerProbe -CandidateHostExe $installedHostExe -ExpectedVersion $resolvedInfoVersion -TimeoutMs 12000)
         } catch {
             Remove-Item -Recurse -Force $targetBinDir -ErrorAction SilentlyContinue
             throw
@@ -290,9 +209,9 @@ if ($Install) {
     # 同步清单、公钥、头像、规则与技能（同样避免非原子截断）
     New-Item -ItemType Directory -Path (Join-Path $userPluginDir "rules") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $userPluginDir "skills\phantom-win") -Force | Out-Null
-    Write-Utf8FileAtomic -targetPath (Join-Path $userPluginDir "plugin.json") -content (Get-Content -Path (Join-Path $distPluginDir "plugin.json") -Raw -Encoding UTF8)
+    Write-Utf8FileAtomic -TargetPath (Join-Path $userPluginDir "plugin.json") -Content (Get-Content -Path (Join-Path $distPluginDir "plugin.json") -Raw -Encoding UTF8)
     if (Test-Path (Join-Path $distPluginDir "release-keys.json")) {
-        Write-Utf8FileAtomic -targetPath (Join-Path $userPluginDir "release-keys.json") -content (Get-Content -Path (Join-Path $distPluginDir "release-keys.json") -Raw -Encoding UTF8)
+        Write-Utf8FileAtomic -TargetPath (Join-Path $userPluginDir "release-keys.json") -Content (Get-Content -Path (Join-Path $distPluginDir "release-keys.json") -Raw -Encoding UTF8)
     }
     $distAssetsDirInstall = Join-Path $distPluginDir "assets"
     if (Test-Path $distAssetsDirInstall) {
@@ -300,8 +219,8 @@ if ($Install) {
         New-Item -ItemType Directory -Path $userAssetsDir -Force | Out-Null
         Copy-Item -Recurse -Force (Join-Path $distAssetsDirInstall "*") $userAssetsDir
     }
-    Write-Utf8FileAtomic -targetPath (Join-Path $userPluginDir "rules\AGENTS.md") -content (Get-Content -Path (Join-Path $distPluginDir "rules\AGENTS.md") -Raw -Encoding UTF8)
-    Write-Utf8FileAtomic -targetPath (Join-Path $userPluginDir "skills\phantom-win\SKILL.md") -content (Get-Content -Path (Join-Path $distPluginDir "skills\phantom-win\SKILL.md") -Raw -Encoding UTF8)
+    Write-Utf8FileAtomic -TargetPath (Join-Path $userPluginDir "rules\AGENTS.md") -Content (Get-Content -Path (Join-Path $distPluginDir "rules\AGENTS.md") -Raw -Encoding UTF8)
+    Write-Utf8FileAtomic -TargetPath (Join-Path $userPluginDir "skills\phantom-win\SKILL.md") -Content (Get-Content -Path (Join-Path $distPluginDir "skills\phantom-win\SKILL.md") -Raw -Encoding UTF8)
 
     # 原子切换 mcp_config.json（保留其他服务与用户自定义 env，生成 .bak 备份）
     Write-PluginMcpConfigAtomic -targetDir $userPluginDir -resolvedHostExe $installedHostExe -dotnetRootPath $dotnetRoot -keepBackup $true

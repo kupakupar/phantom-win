@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using PhantomWin.Host.Ledger;
+using PhantomWin.Contracts.Configuration;
 
 namespace PhantomWin.Host.Audit;
 
@@ -51,14 +51,13 @@ public sealed class AuditLogger
             return Path.GetFullPath(explicitPath.Trim());
         }
 
-        string? envDir = Environment.GetEnvironmentVariable(OperationLedger.LedgerDirEnvVar);
+        string? envDir = Environment.GetEnvironmentVariable(PhantomWinEnvironment.LedgerDirEnvVar);
         if (!string.IsNullOrWhiteSpace(envDir))
         {
             return Path.Combine(Path.GetFullPath(envDir.Trim()), "audit.jsonl");
         }
 
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localAppData, "PhantomWin", "audit", "audit.jsonl");
+        return PhantomWinEnvironment.GetDefaultLocalAppDataPath("audit", "audit.jsonl");
     }
 
     public static string? SanitizeValuePreview(string? value, bool isSensitivePassword)

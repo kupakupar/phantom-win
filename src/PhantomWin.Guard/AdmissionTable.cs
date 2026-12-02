@@ -1,9 +1,10 @@
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using PhantomWin.Contracts.Configuration;
 using PhantomWin.Contracts.Identity;
 using PhantomWin.Contracts.Interfaces;
 using PhantomWin.Contracts.Operations;
+using PhantomWin.Contracts.Serialization;
 
 namespace PhantomWin.Guard;
 
@@ -14,16 +15,8 @@ namespace PhantomWin.Guard;
 /// </summary>
 public sealed class AdmissionTable : IAdmissionTable
 {
-    public const string CapabilitiesPathEnvVar = "PHANTOMWIN_CAPABILITIES_PATH";
+    public const string CapabilitiesPathEnvVar = PhantomWinEnvironment.CapabilitiesPathEnvVar;
     private const string StaticFallbackSource = "static";
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Converters = { new JsonStringEnumConverter() }
-    };
 
     private readonly LearnedStore _learnedStore;
     private readonly IReadOnlyList<AdmissionEntry> _staticEntries;
@@ -249,7 +242,7 @@ public sealed class AdmissionTable : IAdmissionTable
     private static IReadOnlyList<AdmissionEntry> LoadStaticCapabilities(string filePath)
     {
         string json = File.ReadAllText(filePath, Encoding.UTF8);
-        CapabilityMatrixDocument? doc = JsonSerializer.Deserialize<CapabilityMatrixDocument>(json, JsonOptions);
+        CapabilityMatrixDocument? doc = JsonSerializer.Deserialize<CapabilityMatrixDocument>(json, PhantomWinJsonOptions.CamelCaseEnum);
         if (doc?.Capabilities is null)
         {
             return [];

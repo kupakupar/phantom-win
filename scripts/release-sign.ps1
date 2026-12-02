@@ -18,6 +18,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "lib\common.ps1")
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($KeysPath)) {
@@ -80,15 +81,6 @@ function New-EcdsaFromJwk($jwk) {
     return [System.Security.Cryptography.ECDsa]::Create($ecParams)
 }
 
-function Write-Utf8NoBom([string]$path, [string]$text) {
-    $parent = Split-Path -Path $path -Parent
-    if (-not [string]::IsNullOrWhiteSpace($parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    }
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($path, $text, $utf8NoBom)
-}
-
 function Invoke-VerifySignature([string]$manifestFile, [string]$sigFile, [string]$keysFile) {
     if (-not (Test-Path $manifestFile)) { throw "Manifest not found: $manifestFile" }
     if (-not (Test-Path $sigFile)) { throw "Signature file not found: $sigFile" }
@@ -148,7 +140,7 @@ if ($GenerateKey) {
         $privPem = $ecdsa.ExportPkcs8PrivateKeyPem()
         $pubPem = $ecdsa.ExportSubjectPublicKeyInfoPem()
 
-        Write-Utf8NoBom -path $PrivateKeyPath -text $privPem
+        Write-Utf8FileAtomic -TargetPath $PrivateKeyPath -Content $privPem
 
         # 尽量收紧私钥文件 NTFS 权限仅限当前用户
         try {
@@ -186,7 +178,7 @@ if ($GenerateKey) {
             activeKeyId   = $KeyId
             keys          = @($keysList)
         }
-        Write-Utf8NoBom -path $KeysPath -text ($keysDoc | ConvertTo-Json -Depth 8)
+        Write-Utf8FileAtomic -TargetPath $KeysPath -Content ($keysDoc | ConvertTo-Json -Depth 8)
 
         Write-Host "Generated offline ECDSA P-256 keypair:"
         Write-Host "  Private key (KEEP OFFLINE): $PrivateKeyPath"
@@ -228,7 +220,7 @@ if ($Sign) {
             manifestSha256  = $manifestSha
             signatureBase64 = [Convert]::ToBase64String($sigBytes)
         }
-        Write-Utf8NoBom -path $SignaturePath -text ($sigDoc | ConvertTo-Json -Depth 5)
+        Write-Utf8FileAtomic -TargetPath $SignaturePath -Content ($sigDoc | ConvertTo-Json -Depth 5)
     } finally {
         $ecdsa.Dispose()
     }

@@ -1,10 +1,11 @@
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using PhantomWin.Contracts.Configuration;
 using PhantomWin.Contracts.Errors;
 using PhantomWin.Contracts.Identity;
 using PhantomWin.Contracts.Ipc;
 using PhantomWin.Contracts.Operations;
+using PhantomWin.Contracts.Serialization;
 
 namespace PhantomWin.Host.Ledger;
 
@@ -22,18 +23,10 @@ public enum IdempotencyReserveOutcome
 /// </summary>
 public sealed class OperationLedger
 {
-    public const string LedgerDirEnvVar = "PHANTOMWIN_LEDGER_DIR";
+    public const string LedgerDirEnvVar = PhantomWinEnvironment.LedgerDirEnvVar;
     public static readonly TimeSpan DefaultIdempotencyTtl = TimeSpan.FromHours(24);
     private const string LedgerFileName = "operations.jsonl";
     private const string IdempotencyFileName = "idempotency.jsonl";
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Converters = { new JsonStringEnumConverter() }
-    };
 
     private readonly string _ledgerDirectory;
     private readonly string _ledgerFilePath;
@@ -59,22 +52,11 @@ public sealed class OperationLedger
 
     public string LedgerFilePath => _ledgerFilePath;
 
-    public static string ResolveLedgerDirectory(string? explicitDirectory = null)
-    {
-        if (!string.IsNullOrWhiteSpace(explicitDirectory))
-        {
-            return Path.GetFullPath(explicitDirectory.Trim());
-        }
-
-        string? envDir = Environment.GetEnvironmentVariable(LedgerDirEnvVar);
-        if (!string.IsNullOrWhiteSpace(envDir))
-        {
-            return Path.GetFullPath(envDir.Trim());
-        }
-
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localAppData, "PhantomWin", "ledger");
-    }
+    public static string ResolveLedgerDirectory(string? explicitDirectory = null) =>
+        PhantomWinEnvironment.ResolveConfiguredPath(
+            explicitDirectory,
+            LedgerDirEnvVar,
+            static () => PhantomWinEnvironment.GetDefaultLocalAppDataPath("ledger"));
 
     public OperationLedgerEntry Create(string operationId, OperationEnvelope envelope, bool globalFrozen = false)
     {
@@ -96,7 +78,7 @@ public sealed class OperationLedger
         lock (_sync)
         {
             _entries[operationId] = entry;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(entry, JsonOptions));
+            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(entry, PhantomWinJsonOptions.CamelCaseEnum));
         }
 
         return entry;
@@ -136,7 +118,7 @@ public sealed class OperationLedger
             };
 
             _entries[operationId] = updated;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, JsonOptions));
+            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, PhantomWinJsonOptions.CamelCaseEnum));
             return updated;
         }
     }
@@ -178,7 +160,7 @@ public sealed class OperationLedger
             _entries[operationId] = completed;
             if (persistToDisk)
             {
-                AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(completed, JsonOptions));
+                AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(completed, PhantomWinJsonOptions.CamelCaseEnum));
             }
             return completed;
         }
@@ -213,7 +195,7 @@ public sealed class OperationLedger
             };
 
             _entries[operationId] = updated;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, JsonOptions));
+            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, PhantomWinJsonOptions.CamelCaseEnum));
             return updated;
         }
     }
@@ -347,7 +329,7 @@ public sealed class OperationLedger
 
             _idempotency[normalizedKey] = entry;
             _persistedInFlightKeys.Add(normalizedKey);
-            AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(entry, JsonOptions));
+            AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(entry, PhantomWinJsonOptions.CamelCaseEnum));
         }
     }
 
@@ -377,7 +359,7 @@ public sealed class OperationLedger
                         RequestDigest: entry.RequestDigest,
                         InFlight: false,
                         ExpiresAtUtc: null);
-                    AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(tombstone, JsonOptions));
+                    AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(tombstone, PhantomWinJsonOptions.CamelCaseEnum));
                 }
             }
         }
@@ -410,7 +392,7 @@ public sealed class OperationLedger
 
             _idempotency[normalizedKey] = record;
             _persistedInFlightKeys.Remove(normalizedKey);
-            AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(record, JsonOptions));
+            AppendJsonLineLocked(_idempotencyFilePath, JsonSerializer.Serialize(record, PhantomWinJsonOptions.CamelCaseEnum));
         }
     }
 
@@ -451,7 +433,7 @@ public sealed class OperationLedger
             };
 
             _entries[operationId] = updated;
-            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, JsonOptions));
+            AppendJsonLineLocked(_ledgerFilePath, JsonSerializer.Serialize(updated, PhantomWinJsonOptions.CamelCaseEnum));
             return updated;
         }
     }
@@ -513,7 +495,7 @@ public sealed class OperationLedger
 
                 try
                 {
-                    OperationLedgerEntry? entry = JsonSerializer.Deserialize<OperationLedgerEntry>(line, JsonOptions);
+                    OperationLedgerEntry? entry = JsonSerializer.Deserialize<OperationLedgerEntry>(line, PhantomWinJsonOptions.CamelCaseEnum);
                     if (entry is not null && !string.IsNullOrWhiteSpace(entry.OperationId))
                     {
                         _entries[entry.OperationId] = entry;
@@ -536,7 +518,7 @@ public sealed class OperationLedger
 
                 try
                 {
-                    IdempotencyEntry? entry = JsonSerializer.Deserialize<IdempotencyEntry>(line, JsonOptions);
+                    IdempotencyEntry? entry = JsonSerializer.Deserialize<IdempotencyEntry>(line, PhantomWinJsonOptions.CamelCaseEnum);
                     if (entry is not null && !string.IsNullOrWhiteSpace(entry.IdempotencyKey))
                     {
                         if (!entry.InFlight && string.IsNullOrWhiteSpace(entry.ResponseJson))

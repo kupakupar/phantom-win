@@ -7,17 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-function Configure-DotNetPath {
-    $dotnetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet'
-    if (Test-Path $dotnetRoot) {
-        $env:DOTNET_ROOT = $dotnetRoot
-        $entries = @($env:PATH -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $filtered = @($entries | Where-Object { $_.TrimEnd('\') -ne $dotnetRoot.TrimEnd('\') })
-        $env:PATH = (@($dotnetRoot) + $filtered) -join ';'
-    }
-}
-
-Configure-DotNetPath
+. (Join-Path $PSScriptRoot 'lib\common.ps1')
+[void](Initialize-PhantomWinDotNetPath)
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
 Push-Location $repoRoot

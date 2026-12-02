@@ -1,9 +1,10 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using PhantomWin.Contracts.Configuration;
 using PhantomWin.Contracts.Identity;
 using PhantomWin.Contracts.Operations;
+using PhantomWin.Contracts.Serialization;
 
 namespace PhantomWin.Guard;
 
@@ -13,18 +14,9 @@ namespace PhantomWin.Guard;
 /// </summary>
 public sealed class LearnedStore
 {
-    public const string LearnedPathEnvVar = "PHANTOMWIN_LEARNED_PATH";
+    public const string LearnedPathEnvVar = PhantomWinEnvironment.LearnedPathEnvVar;
     public const string LearnedSourceName = "learned";
     private const string SchemaVersion = "1.0";
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        WriteIndented = true,
-        Converters = { new JsonStringEnumConverter() }
-    };
 
     private readonly string _filePath;
     private readonly string _mutexName;
@@ -60,19 +52,11 @@ public sealed class LearnedStore
         }
     }
 
-    public static string GetDefaultFilePath()
-    {
-        string? envPath = Environment.GetEnvironmentVariable(LearnedPathEnvVar);
-        if (!string.IsNullOrWhiteSpace(envPath))
-        {
-            return Path.GetFullPath(envPath.Trim());
-        }
-
-        return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "PhantomWin",
-            "learned.json");
-    }
+    public static string GetDefaultFilePath() =>
+        PhantomWinEnvironment.ResolveConfiguredPath(
+            explicitPath: null,
+            LearnedPathEnvVar,
+            static () => PhantomWinEnvironment.GetDefaultLocalAppDataPath("learned.json"));
 
     public void Record(AdmissionKey key, string reason)
     {
@@ -384,7 +368,7 @@ public sealed class LearnedStore
                 return;
             }
 
-            LearnedStoreDocument? doc = JsonSerializer.Deserialize<LearnedStoreDocument>(json, JsonOptions);
+            LearnedStoreDocument? doc = JsonSerializer.Deserialize<LearnedStoreDocument>(json, PhantomWinJsonOptions.CamelCaseEnumIndented);
             if (doc?.Entries is null)
             {
                 return;
@@ -444,7 +428,7 @@ public sealed class LearnedStore
         }
 
         var doc = new LearnedStoreDocument(SchemaVersion, _entries.ToArray());
-        string json = JsonSerializer.Serialize(doc, JsonOptions);
+        string json = JsonSerializer.Serialize(doc, PhantomWinJsonOptions.CamelCaseEnumIndented);
         string tempPath = Path.Combine(
             directory ?? Path.GetTempPath(),
             $"{Path.GetFileName(_filePath)}.{Guid.NewGuid():N}.tmp");

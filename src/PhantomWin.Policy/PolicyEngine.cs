@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using PhantomWin.Contracts.Configuration;
 using PhantomWin.Contracts.Identity;
 using PhantomWin.Contracts.Interfaces;
 
@@ -61,7 +62,7 @@ public sealed partial class PolicyJsonContext : JsonSerializerContext
 /// </summary>
 public sealed class PolicyEngine : IPolicyEngine
 {
-    public const string PolicyPathEnvVar = "PHANTOMWIN_POLICY_PATH";
+    public const string PolicyPathEnvVar = PhantomWinEnvironment.PolicyPathEnvVar;
 
     private readonly string _policyFilePath;
     private readonly object _reloadLock = new();
@@ -110,22 +111,11 @@ public sealed class PolicyEngine : IPolicyEngine
         }
     }
 
-    public static string ResolvePolicyPath(string? explicitPath = null)
-    {
-        if (!string.IsNullOrWhiteSpace(explicitPath))
-        {
-            return Path.GetFullPath(explicitPath.Trim());
-        }
-
-        string? envPath = Environment.GetEnvironmentVariable(PolicyPathEnvVar);
-        if (!string.IsNullOrWhiteSpace(envPath))
-        {
-            return Path.GetFullPath(envPath.Trim());
-        }
-
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        return Path.Combine(appData, "PhantomWin", "policy.json");
-    }
+    public static string ResolvePolicyPath(string? explicitPath = null) =>
+        PhantomWinEnvironment.ResolveConfiguredPath(
+            explicitPath,
+            PolicyPathEnvVar,
+            static () => PhantomWinEnvironment.GetDefaultRoamingAppDataPath("policy.json"));
 
     public bool IsHardBlacklisted(
         string exeName,

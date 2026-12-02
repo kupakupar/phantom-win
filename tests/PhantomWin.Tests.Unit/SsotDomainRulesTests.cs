@@ -1,5 +1,13 @@
+using System.Text.Json;
+using PhantomWin.Contracts.Configuration;
 using PhantomWin.Contracts.Identity;
+using PhantomWin.Contracts.Operations;
+using PhantomWin.Contracts.Serialization;
 using PhantomWin.Core.Identity;
+using PhantomWin.Guard;
+using PhantomWin.Host.Ledger;
+using PhantomWin.Host.Supervision;
+using PhantomWin.Policy;
 using Xunit;
 
 namespace PhantomWin.Tests.Unit;
@@ -96,5 +104,44 @@ public sealed class SsotDomainRulesTests
         Assert.Equal("Tier2-Win32Msg", ExecutionTiers.Tier2Win32Msg);
         Assert.Equal("Tier3-ChromiumCDP", ExecutionTiers.Tier3ChromiumCdp);
         Assert.Equal("Tier4-DirectFallback", ExecutionTiers.Tier4DirectFallback);
+    }
+
+    [Fact]
+    public void PhantomWinEnvironment_ConstantsAndHelpersMatchCanonicalContract()
+    {
+        Assert.Equal(PhantomWinEnvironment.PolicyPathEnvVar, PolicyEngine.PolicyPathEnvVar);
+        Assert.Equal(PhantomWinEnvironment.CapabilitiesPathEnvVar, AdmissionTable.CapabilitiesPathEnvVar);
+        Assert.Equal(PhantomWinEnvironment.LearnedPathEnvVar, LearnedStore.LearnedPathEnvVar);
+        Assert.Equal(PhantomWinEnvironment.LedgerDirEnvVar, OperationLedger.LedgerDirEnvVar);
+        Assert.Equal(PhantomWinEnvironment.WorkerPathEnvVar, WorkerSupervisor.WorkerPathEnvVar);
+        Assert.Equal(PhantomWinEnvironment.StrictSiblingWorkerEnvVar, WorkerSupervisor.StrictSiblingWorkerEnvVar);
+
+        Assert.True(PhantomWinEnvironment.IsTruthyValue("1"));
+        Assert.True(PhantomWinEnvironment.IsTruthyValue(" TRUE "));
+        Assert.False(PhantomWinEnvironment.IsTruthyValue("0"));
+        Assert.False(PhantomWinEnvironment.IsTruthyValue(null));
+
+        string localPath = PhantomWinEnvironment.GetDefaultLocalAppDataPath("ledger");
+        Assert.EndsWith(Path.Combine("PhantomWin", "ledger"), localPath, StringComparison.OrdinalIgnoreCase);
+
+        string roamingPath = PhantomWinEnvironment.GetDefaultRoamingAppDataPath("policy.json");
+        Assert.EndsWith(Path.Combine("PhantomWin", "policy.json"), roamingPath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void PhantomWinJsonOptions_CamelCaseEnumSerializesAndDeserializesEnumsCaseInsensitively()
+    {
+        var key = new AdmissionKey(WindowFramework.Wpf, "Button", ActionKind.Invoke, WindowVisualState.Visible);
+        string compact = JsonSerializer.Serialize(key, PhantomWinJsonOptions.CamelCaseEnum);
+        string indented = JsonSerializer.Serialize(key, PhantomWinJsonOptions.CamelCaseEnumIndented);
+
+        Assert.DoesNotContain('\n', compact);
+        Assert.Contains('\n', indented);
+        Assert.Contains("\"framework\":\"Wpf\"", compact);
+
+        AdmissionKey? restored = JsonSerializer.Deserialize<AdmissionKey>(compact.ToUpperInvariant(), PhantomWinJsonOptions.CamelCaseEnum);
+        Assert.NotNull(restored);
+        Assert.Equal(WindowFramework.Wpf, restored!.Framework);
+        Assert.Equal(ActionKind.Invoke, restored.Action);
     }
 }

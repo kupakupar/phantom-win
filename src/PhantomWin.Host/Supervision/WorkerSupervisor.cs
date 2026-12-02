@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using PhantomWin.Contracts.Configuration;
 using PhantomWin.Contracts.Errors;
 using PhantomWin.Contracts.Identity;
 using PhantomWin.Contracts.Ipc;
@@ -23,7 +24,8 @@ public sealed record WorkerCallResult(
 /// </summary>
 public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
 {
-    public const string StrictSiblingWorkerEnvVar = "PHANTOMWIN_STRICT_SIBLING_WORKER";
+    public const string WorkerPathEnvVar = PhantomWinEnvironment.WorkerPathEnvVar;
+    public const string StrictSiblingWorkerEnvVar = PhantomWinEnvironment.StrictSiblingWorkerEnvVar;
     public static readonly TimeSpan DefaultIdleTimeout = TimeSpan.FromMinutes(5);
     public const int DefaultRequestTimeoutMs = 5000;
     private const long SeqBaseStride = 1_000L;
@@ -675,14 +677,14 @@ public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
         }
 
         string sibling = Path.Combine(AppContext.BaseDirectory, "PhantomWin.Worker.exe");
-        bool enforceSibling = strictSiblingOnly || IsTruthyEnv(Environment.GetEnvironmentVariable(StrictSiblingWorkerEnvVar));
+        bool enforceSibling = strictSiblingOnly || PhantomWinEnvironment.IsTruthyFlag(StrictSiblingWorkerEnvVar);
         if (enforceSibling)
         {
-            // 发布包与更新激活门禁模式下严格锁定同目录 Worker，绝不读取 PHANTOMWIN_WORKER_PATH 或回退至源码开发目录。
+            // 发布包与更新激活门禁模式下严格锁定同目录 Worker，绝不读取外部路径覆盖或回退至源码开发目录。
             return sibling;
         }
 
-        string? envPath = Environment.GetEnvironmentVariable("PHANTOMWIN_WORKER_PATH");
+        string? envPath = Environment.GetEnvironmentVariable(WorkerPathEnvVar);
         if (!string.IsNullOrWhiteSpace(envPath))
         {
             return Path.GetFullPath(envPath);
@@ -731,10 +733,6 @@ public sealed class WorkerSupervisor : IAsyncDisposable, IDisposable
             ? ["Release", "Debug"]
             : ["Debug", "Release"];
     }
-
-    private static bool IsTruthyEnv(string? raw) =>
-        string.Equals(raw?.Trim(), "1", StringComparison.Ordinal) ||
-        string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
 
     private sealed class WorkerSession : IAsyncDisposable
     {
