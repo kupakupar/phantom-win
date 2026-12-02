@@ -180,6 +180,14 @@ public sealed record UiaPointProbeResult(
 public delegate Task<UiaPointProbeResult> UiaDetailedPointProbeAsync(ScreenPx screenPoint, CancellationToken ct);
 
 /// <summary>
+/// 批量只读 UIA 点位探测委托：将多组屏幕坐标打包为单次 MTA 线程切换与共享状态校验，消除 N+1 跨线程往返。
+/// 返回列表长度与顺序必须与 <paramref name="screenPoints"/> 一一对应。
+/// </summary>
+public delegate Task<IReadOnlyList<UiaPointProbeResult>> UiaBatchDetailedPointProbeAsync(
+    IReadOnlyList<ScreenPx> screenPoints,
+    CancellationToken ct);
+
+/// <summary>
 /// OCR 到 UIA 可操作元素绑定的拒收原因。
 /// </summary>
 public enum OcrBindingRejectionReason

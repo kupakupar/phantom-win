@@ -314,30 +314,23 @@ internal static class VisionObservationService
                 }
                 else
                 {
-                    UiaDetailedPointProbeAsync guardedDetailedProbe = async (screenPt, token) =>
+                    UiaBatchDetailedPointProbeAsync guardedBatchProbe = async (screenPoints, token) =>
                     {
                         EnsureCapturedFrameFresh(captureEngine, bgra.Geometry, payload.Target);
-                        UiaEngine.UiaPointProbeDetail detail = await uiaEngine.ProbePointDetailedAsync(
+                        IReadOnlyList<UiaEngine.UiaPointProbeDetail> details = await uiaEngine.ProbePointsBatchAsync(
                             payload.Target,
-                            screenPt,
+                            screenPoints,
                             snapshot.Elements,
                             token).ConfigureAwait(false);
+                        EnsureCapturedFrameFresh(captureEngine, bgra.Geometry, payload.Target);
 
-                        return detail.Kind switch
+                        var results = new UiaPointProbeResult[details.Count];
+                        for (int i = 0; i < details.Count; i++)
                         {
-                            UiaEngine.UiaPointHitKind.SnapshotElement or UiaEngine.UiaPointHitKind.UnboundElement =>
-                                new UiaPointProbeResult(UiaPointProbeStatus.Hit, detail.Element, detail.Diagnostic),
-                            UiaEngine.UiaPointHitKind.OutOfSnapshot =>
-                                new UiaPointProbeResult(UiaPointProbeStatus.OutOfSnapshot, detail.Element, detail.Diagnostic),
-                            UiaEngine.UiaPointHitKind.CrossWindowOrProcess =>
-                                new UiaPointProbeResult(UiaPointProbeStatus.CrossWindowOrProcess, detail.Element, detail.Diagnostic),
-                            UiaEngine.UiaPointHitKind.Ambiguous =>
-                                new UiaPointProbeResult(UiaPointProbeStatus.Ambiguous, detail.Element, detail.Diagnostic),
-                            UiaEngine.UiaPointHitKind.ProbeFailed =>
-                                new UiaPointProbeResult(UiaPointProbeStatus.ProbeFailed, detail.Element, detail.Diagnostic),
-                            _ =>
-                                new UiaPointProbeResult(UiaPointProbeStatus.Empty, null, detail.Diagnostic)
-                        };
+                            results[i] = MapProbeDetail(details[i]);
+                        }
+
+                        return results;
                     };
 
                     if (normalizedQuery is not null)
@@ -348,7 +341,7 @@ internal static class VisionObservationService
                             bgra,
                             snapshot.Elements,
                             ocrMapper,
-                            guardedDetailedProbe,
+                            guardedBatchProbe,
                             payload.Target.Generation,
                             ct).ConfigureAwait(false);
                     }
@@ -357,7 +350,7 @@ internal static class VisionObservationService
                         boundTargets = await ocrMapper.BindBatchAsync(
                             hitsToBind,
                             bgra.Geometry,
-                            detailedPointProbeAsync: guardedDetailedProbe,
+                            batchDetailedPointProbeAsync: guardedBatchProbe,
                             candidateElements: snapshot.Elements,
                             frameTrust: bgra.Trust,
                             expectedWindowGeneration: payload.Target.Generation,
@@ -882,6 +875,23 @@ internal static class VisionObservationService
         return matched;
     }
 
+    private static UiaPointProbeResult MapProbeDetail(UiaEngine.UiaPointProbeDetail detail) =>
+        detail.Kind switch
+        {
+            UiaEngine.UiaPointHitKind.SnapshotElement or UiaEngine.UiaPointHitKind.UnboundElement =>
+                new UiaPointProbeResult(UiaPointProbeStatus.Hit, detail.Element, detail.Diagnostic),
+            UiaEngine.UiaPointHitKind.OutOfSnapshot =>
+                new UiaPointProbeResult(UiaPointProbeStatus.OutOfSnapshot, detail.Element, detail.Diagnostic),
+            UiaEngine.UiaPointHitKind.CrossWindowOrProcess =>
+                new UiaPointProbeResult(UiaPointProbeStatus.CrossWindowOrProcess, detail.Element, detail.Diagnostic),
+            UiaEngine.UiaPointHitKind.Ambiguous =>
+                new UiaPointProbeResult(UiaPointProbeStatus.Ambiguous, detail.Element, detail.Diagnostic),
+            UiaEngine.UiaPointHitKind.ProbeFailed =>
+                new UiaPointProbeResult(UiaPointProbeStatus.ProbeFailed, detail.Element, detail.Diagnostic),
+            _ =>
+                new UiaPointProbeResult(UiaPointProbeStatus.Empty, null, detail.Diagnostic)
+        };
+
     internal static Task<IReadOnlyList<OcrBoundTarget>> BindUniqueQueryHitsAsync(
         string normalizedQuery,
         IReadOnlyList<OcrLineHit> matchedHits,
@@ -899,6 +909,7 @@ internal static class VisionObservationService
             ocrMapper,
             elementFromPointAsync,
             detailedPointProbeAsync: null,
+            batchDetailedPointProbeAsync: null,
             expectedWindowGeneration,
             ct);
 
@@ -921,6 +932,31 @@ internal static class VisionObservationService
             ocrMapper,
             elementFromPointAsync: null,
             detailedPointProbeAsync,
+            batchDetailedPointProbeAsync: null,
+            expectedWindowGeneration,
+            ct);
+    }
+
+    internal static Task<IReadOnlyList<OcrBoundTarget>> BindUniqueQueryHitsAsync(
+        string normalizedQuery,
+        IReadOnlyList<OcrLineHit> matchedHits,
+        CapturedBgraFrame bgra,
+        IReadOnlyList<ObservedElement> snapshotElements,
+        OcrToElementMapper ocrMapper,
+        UiaBatchDetailedPointProbeAsync batchDetailedPointProbeAsync,
+        long expectedWindowGeneration,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(batchDetailedPointProbeAsync);
+        return BindUniqueQueryHitsCoreAsync(
+            normalizedQuery,
+            matchedHits,
+            bgra,
+            snapshotElements,
+            ocrMapper,
+            elementFromPointAsync: null,
+            detailedPointProbeAsync: null,
+            batchDetailedPointProbeAsync,
             expectedWindowGeneration,
             ct);
     }
@@ -933,6 +969,7 @@ internal static class VisionObservationService
         OcrToElementMapper ocrMapper,
         UiaElementFromPointAsync? elementFromPointAsync,
         UiaDetailedPointProbeAsync? detailedPointProbeAsync,
+        UiaBatchDetailedPointProbeAsync? batchDetailedPointProbeAsync,
         long expectedWindowGeneration,
         CancellationToken ct)
     {
@@ -1019,45 +1056,70 @@ internal static class VisionObservationService
         OcrBoundTarget singleResult;
         if (OcrToElementMapper.AreTextsSimilar(normalizedQuery, singleNorm, 0.65))
         {
-            singleResult = detailedPointProbeAsync is not null
+            singleResult = batchDetailedPointProbeAsync is not null
                 ? await ocrMapper.FindUniqueByTextAsync(
                     normalizedQuery,
                     matchedHits,
                     bgra.Geometry,
-                    detailedPointProbeAsync,
+                    batchDetailedPointProbeAsync,
                     snapshotElements,
                     bgra.Trust,
                     expectedWindowGeneration,
                     ct).ConfigureAwait(false)
-                : await ocrMapper.FindUniqueByTextAsync(
-                    normalizedQuery,
-                    matchedHits,
-                    bgra.Geometry,
-                    elementFromPointAsync,
-                    snapshotElements,
-                    bgra.Trust,
-                    expectedWindowGeneration,
-                    ct).ConfigureAwait(false);
+                : detailedPointProbeAsync is not null
+                    ? await ocrMapper.FindUniqueByTextAsync(
+                        normalizedQuery,
+                        matchedHits,
+                        bgra.Geometry,
+                        detailedPointProbeAsync,
+                        snapshotElements,
+                        bgra.Trust,
+                        expectedWindowGeneration,
+                        ct).ConfigureAwait(false)
+                    : await ocrMapper.FindUniqueByTextAsync(
+                        normalizedQuery,
+                        matchedHits,
+                        bgra.Geometry,
+                        elementFromPointAsync,
+                        snapshotElements,
+                        bgra.Trust,
+                        expectedWindowGeneration,
+                        ct).ConfigureAwait(false);
         }
         else
         {
-            singleResult = detailedPointProbeAsync is not null
-                ? await ocrMapper.BindAsync(
-                    singleHit,
+            if (batchDetailedPointProbeAsync is not null)
+            {
+                IReadOnlyList<OcrBoundTarget> batchSingle = await ocrMapper.BindBatchAsync(
+                    [singleHit],
                     bgra.Geometry,
-                    detailedPointProbeAsync,
-                    snapshotElements,
-                    bgra.Trust,
-                    expectedWindowGeneration,
-                    ct).ConfigureAwait(false)
-                : await ocrMapper.BindAsync(
-                    singleHit,
-                    bgra.Geometry,
-                    elementFromPointAsync,
+                    batchDetailedPointProbeAsync,
                     snapshotElements,
                     bgra.Trust,
                     expectedWindowGeneration,
                     ct).ConfigureAwait(false);
+                singleResult = batchSingle[0];
+            }
+            else
+            {
+                singleResult = detailedPointProbeAsync is not null
+                    ? await ocrMapper.BindAsync(
+                        singleHit,
+                        bgra.Geometry,
+                        detailedPointProbeAsync,
+                        snapshotElements,
+                        bgra.Trust,
+                        expectedWindowGeneration,
+                        ct).ConfigureAwait(false)
+                    : await ocrMapper.BindAsync(
+                        singleHit,
+                        bgra.Geometry,
+                        elementFromPointAsync,
+                        snapshotElements,
+                        bgra.Trust,
+                        expectedWindowGeneration,
+                        ct).ConfigureAwait(false);
+            }
         }
 
         return [singleResult];

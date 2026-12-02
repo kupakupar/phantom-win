@@ -12,6 +12,8 @@ internal sealed class UiaCachedResources
 {
     public required IUIAutomationCacheRequest ElementOnlyCache { get; init; }
     public required IUIAutomationCacheRequest VerifyElementCache { get; init; }
+    public required IUIAutomationCacheRequest PointProbeCache { get; init; }
+    public required IUIAutomationCacheRequest ParentHwndWalkCache { get; init; }
     public required IUIAutomationCacheRequest ElementChildrenCache { get; init; }
     public required IUIAutomationCacheRequest SubtreeCache { get; init; }
     public required IUIAutomationCondition ControlViewCondition { get; init; }
@@ -21,6 +23,8 @@ internal sealed class UiaCachedResources
     {
         UiaInteropHelpers.ReleaseCom(SubtreeCache);
         UiaInteropHelpers.ReleaseCom(ElementChildrenCache);
+        UiaInteropHelpers.ReleaseCom(ParentHwndWalkCache);
+        UiaInteropHelpers.ReleaseCom(PointProbeCache);
         UiaInteropHelpers.ReleaseCom(VerifyElementCache);
         UiaInteropHelpers.ReleaseCom(ElementOnlyCache);
         UiaInteropHelpers.ReleaseCom(ControlViewCondition);
@@ -244,6 +248,13 @@ public sealed unsafe class UiaThread : IUiaTargetExecutor, IDisposable
             IUIAutomationTreeWalker controlViewWalker = _uia.ControlViewWalker;
             IUIAutomationCacheRequest elementOnlyCache = TreeReader.CreateStandardCacheRequest(_uia);
             IUIAutomationCacheRequest verifyElementCache = TreeReader.CreateVerifyCacheRequest(_uia);
+            IUIAutomationCacheRequest pointProbeCache = TreeReader.CreateStandardCacheRequest(_uia);
+            pointProbeCache.AddProperty(UIA_PROPERTY_ID.UIA_ProcessIdPropertyId);
+            IUIAutomationCacheRequest parentHwndWalkCache = _uia.CreateCacheRequest();
+            parentHwndWalkCache.TreeScope = TreeScope.TreeScope_Element;
+            parentHwndWalkCache.AddProperty(UIA_PROPERTY_ID.UIA_ProcessIdPropertyId);
+            parentHwndWalkCache.AddProperty(UIA_PROPERTY_ID.UIA_NativeWindowHandlePropertyId);
+            parentHwndWalkCache.AddProperty(UIA_PROPERTY_ID.UIA_RuntimeIdPropertyId);
             IUIAutomationCacheRequest elementChildrenCache = TreeReader.CreateStandardCacheRequest(
                 _uia,
                 TreeScope.TreeScope_Element | TreeScope.TreeScope_Children,
@@ -257,6 +268,8 @@ public sealed unsafe class UiaThread : IUiaTargetExecutor, IDisposable
             {
                 ElementOnlyCache = elementOnlyCache,
                 VerifyElementCache = verifyElementCache,
+                PointProbeCache = pointProbeCache,
+                ParentHwndWalkCache = parentHwndWalkCache,
                 ElementChildrenCache = elementChildrenCache,
                 SubtreeCache = subtreeCache,
                 ControlViewCondition = controlViewCond,

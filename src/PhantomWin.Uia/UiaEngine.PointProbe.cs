@@ -91,6 +91,8 @@ public sealed partial class UiaEngine
                 target,
                 screenPoint,
                 snapshotElements,
+                snapshotIndex: null,
+                skipTargetAliveCheck: false,
                 injectedFailure ?? SimulatePointProbeFailureForTest,
                 WrapPointElementForTest),
             ct).ConfigureAwait(false);
@@ -113,8 +115,85 @@ public sealed partial class UiaEngine
                 target,
                 screenPoint,
                 snapshotElements,
+                snapshotIndex: null,
+                skipTargetAliveCheck: false,
                 SimulatePointProbeFailureForTest,
                 WrapPointElementForTest),
+            ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 批量在单次 UIA MTA 线程投递内完成多点位只读探测：
+    /// 仅校验一次窗口存活、预建 O(1) RuntimeId 快照索引、复用常驻 <c>PointProbeCache</c> 并自动对重复坐标去重，
+    /// 彻底消除 OCR 交叉绑定中的 N+1 线程切换与 COM CacheRequest 反复创建开销。
+    /// </summary>
+    public async Task<IReadOnlyList<UiaPointProbeDetail>> ProbePointsBatchAsync(
+        WindowIdentity target,
+        IReadOnlyList<ScreenPx> screenPoints,
+        IReadOnlyList<ObservedElement>? snapshotElements = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_router.IsDisposed, this);
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(screenPoints);
+
+        if (screenPoints.Count == 0)
+        {
+            return Array.Empty<UiaPointProbeDetail>();
+        }
+
+        SnapshotLookupIndex? snapshotIndex = snapshotElements is not null
+            ? SnapshotLookupIndex.Build(snapshotElements)
+            : null;
+        Func<ScreenPx, string?>? simFail = SimulatePointProbeFailureForTest;
+        Func<IUIAutomationElement, bool, IUIAutomationElement>? wrapEl = WrapPointElementForTest;
+
+        return await _router.InvokeForegroundForTargetAsync(
+            target,
+            (uia, res, _) =>
+            {
+                var results = new UiaPointProbeDetail[screenPoints.Count];
+                if (!UiaInteropHelpers.IsTargetWindowAlive(target))
+                {
+                    var dead = new UiaPointProbeDetail(UiaPointHitKind.ProbeFailed, null, "目标窗口已失活或句柄归属变更。");
+                    Array.Fill(results, dead);
+                    return (IReadOnlyList<UiaPointProbeDetail>)results;
+                }
+
+                Dictionary<ScreenPx, UiaPointProbeDetail>? dedupCache = screenPoints.Count > 1
+                    ? new Dictionary<ScreenPx, UiaPointProbeDetail>(screenPoints.Count)
+                    : null;
+                Dictionary<RuntimeIdKey, bool>? verifiedAncestors = screenPoints.Count > 1
+                    ? new Dictionary<RuntimeIdKey, bool>(32)
+                    : null;
+
+                for (int i = 0; i < screenPoints.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    ScreenPx pt = screenPoints[i];
+                    if (dedupCache is not null && dedupCache.TryGetValue(pt, out UiaPointProbeDetail cached))
+                    {
+                        results[i] = cached;
+                        continue;
+                    }
+
+                    UiaPointProbeDetail detail = ProbeElementFromPointDetailed(
+                        uia,
+                        res,
+                        target,
+                        pt,
+                        snapshotElements,
+                        snapshotIndex,
+                        skipTargetAliveCheck: true,
+                        simFail,
+                        wrapEl,
+                        verifiedAncestors);
+                    results[i] = detail;
+                    dedupCache?[pt] = detail;
+                }
+
+                return (IReadOnlyList<UiaPointProbeDetail>)results;
+            },
             ct).ConfigureAwait(false);
     }
 
@@ -203,15 +282,18 @@ public sealed partial class UiaEngine
         WindowIdentity target,
         ScreenPx screenPoint,
         IReadOnlyList<ObservedElement>? snapshotElements,
+        SnapshotLookupIndex? snapshotIndex = null,
+        bool skipTargetAliveCheck = false,
         Func<ScreenPx, string?>? simulatePointProbeFailure = null,
-        Func<IUIAutomationElement, bool, IUIAutomationElement>? wrapPointElementForTest = null)
+        Func<IUIAutomationElement, bool, IUIAutomationElement>? wrapPointElementForTest = null,
+        Dictionary<RuntimeIdKey, bool>? verifiedAncestors = null)
     {
-        if (!UiaInteropHelpers.IsTargetWindowAlive(target))
+        if (!skipTargetAliveCheck && !UiaInteropHelpers.IsTargetWindowAlive(target))
         {
             return new UiaPointProbeDetail(UiaPointHitKind.ProbeFailed, null, "目标窗口已失活或句柄归属变更。");
         }
 
-        IUIAutomationCacheRequest? pointCache = null;
+        IUIAutomationCacheRequest pointCache = res.PointProbeCache;
         var comRefs = new List<object>(8);
 
         try
@@ -225,11 +307,9 @@ public sealed partial class UiaEngine
                 }
             }
 
-            pointCache = TreeReader.CreateStandardCacheRequest(uia);
-            pointCache.AddProperty(UIA_PROPERTY_ID.UIA_ProcessIdPropertyId);
-            pointCache.AddProperty(UIA_PROPERTY_ID.UIA_NativeWindowHandlePropertyId);
-
             var pt = new Point(screenPoint.X, screenPoint.Y);
+            bool preWinMatchesTarget = wrapPointElementForTest is null && IsPointTopmostOnTargetWindow(pt, target);
+
             IUIAutomationElement? hit;
             try
             {
@@ -260,7 +340,25 @@ public sealed partial class UiaEngine
                     $"点位 {screenPoint} 命中外部进程 PID={hitPid}。");
             }
 
-            if (!BelongsToTargetWindow(hit, res.ControlViewWalker, pointCache, target, comRefs))
+            // 极速路径：若命中元素本身带 NativeWindowHandle 直接 0-RPC 核验；
+            // 否则在无测试包装器且抓点前后本地 Win32 WindowFromPoint 顶层根句柄均为 target.Hwnd 时，
+            // 直接跳过 4~6 跳跨进程 GetParentElementBuildCache（回退路径使用极简 3-prop ParentHwndWalkCache + 祖先 RuntimeId 记忆化）。
+            long firstHwnd = TryGetCachedNativeWindowHandle(hit);
+            bool verifiedBelongs;
+            if (firstHwnd != 0)
+            {
+                verifiedBelongs = IsMatchingWindowHwnd(firstHwnd, target);
+            }
+            else if (preWinMatchesTarget && IsPointTopmostOnTargetWindow(pt, target))
+            {
+                verifiedBelongs = true;
+            }
+            else
+            {
+                verifiedBelongs = BelongsToTargetWindow(hit, res.ControlViewWalker, res.ParentHwndWalkCache, target, comRefs, verifiedAncestors);
+            }
+
+            if (!verifiedBelongs)
             {
                 return new UiaPointProbeDetail(
                     UiaPointHitKind.CrossWindowOrProcess,
@@ -268,6 +366,8 @@ public sealed partial class UiaEngine
                     $"点位 {screenPoint} 命中同进程其它窗口（非目标窗口）。");
             }
 
+            // 当存在 snapshotElements 时，快照匹配只核验结构字段与 RuntimeId 并直接返回快照节点，无需为每个探针发额外未缓存 ValuePreview COM RPC。
+            bool needLiveValuePreview = snapshotElements is null;
             IUIAutomationElement extractTarget = wrapPointElementForTest is not null
                 ? wrapPointElementForTest(hit, false)
                 : hit;
@@ -279,7 +379,7 @@ public sealed partial class UiaEngine
                     target.Generation,
                     [],
                     siblingIndex: 0,
-                    includeValuePreview: true,
+                    includeValuePreview: needLiveValuePreview,
                     requireRuntimeIdReadSuccess: true);
             if (extracted is null)
             {
@@ -299,9 +399,13 @@ public sealed partial class UiaEngine
                     hit,
                     res.ControlViewWalker,
                     pointCache,
+                    res.ParentHwndWalkCache,
                     target,
                     screenPoint,
                     comRefs,
+                    needLiveValuePreview,
+                    skipAncestorHwndWalk: preWinMatchesTarget && IsPointTopmostOnTargetWindow(pt, target),
+                    verifiedAncestors,
                     out bool ancestorProbeFailed,
                     wrapPointElementForTest);
                 if (ancestorProbeFailed)
@@ -318,7 +422,9 @@ public sealed partial class UiaEngine
                 }
             }
 
-            UiaSnapshotMatchOutcome outcome = MatchSnapshotElementStrict(candidate, snapshotElements);
+            UiaSnapshotMatchOutcome outcome = snapshotIndex is not null
+                ? snapshotIndex.MatchStrict(candidate)
+                : MatchSnapshotElementStrict(candidate, snapshotElements);
             return outcome.Kind switch
             {
                 UiaSnapshotMatchKind.UniqueMatch => new UiaPointProbeDetail(UiaPointHitKind.SnapshotElement, outcome.Element),
@@ -337,16 +443,22 @@ public sealed partial class UiaEngine
         finally
         {
             UiaInteropHelpers.ReleaseAllComReferences(comRefs);
-            UiaInteropHelpers.ReleaseComReference(pointCache);
         }
+    }
+
+    private static unsafe bool IsPointTopmostOnTargetWindow(Point pt, WindowIdentity target)
+    {
+        HWND winAtPt = PInvoke.WindowFromPoint(pt);
+        return !winAtPt.IsNull && IsMatchingWindowHwnd((long)winAtPt.Value, target);
     }
 
     private static bool BelongsToTargetWindow(
         IUIAutomationElement hit,
         IUIAutomationTreeWalker walker,
-        IUIAutomationCacheRequest pointCache,
+        IUIAutomationCacheRequest parentWalkCache,
         WindowIdentity target,
-        List<object> comRefs)
+        List<object> comRefs,
+        Dictionary<RuntimeIdKey, bool>? verifiedAncestors)
     {
         long firstHwnd = TryGetCachedNativeWindowHandle(hit);
         if (firstHwnd != 0)
@@ -354,43 +466,91 @@ public sealed partial class UiaEngine
             return IsMatchingWindowHwnd(firstHwnd, target);
         }
 
+        List<RuntimeIdKey>? visitedKeys = verifiedAncestors is not null ? new List<RuntimeIdKey>(8) : null;
+        if (visitedKeys is not null && TryGetCachedRuntimeIdKey(hit, out RuntimeIdKey hitKey))
+        {
+            if (verifiedAncestors!.TryGetValue(hitKey, out bool cachedBelongs))
+            {
+                return cachedBelongs;
+            }
+
+            visitedKeys.Add(hitKey);
+        }
+
         IUIAutomationElement current = hit;
+        bool result = false;
         for (int depth = 0; depth < 24; depth++)
         {
             IUIAutomationElement? parent;
             try
             {
-                parent = walker.GetParentElementBuildCache(current, pointCache);
+                parent = walker.GetParentElementBuildCache(current, parentWalkCache);
             }
             catch (COMException)
             {
-                return false;
+                result = false;
+                break;
             }
 
             if (parent is null)
             {
-                return false;
+                result = false;
+                break;
             }
 
             comRefs.Add(parent);
+
+            if (visitedKeys is not null && TryGetCachedRuntimeIdKey(parent, out RuntimeIdKey parentKey))
+            {
+                if (verifiedAncestors!.TryGetValue(parentKey, out bool parentCached))
+                {
+                    result = parentCached;
+                    break;
+                }
+
+                visitedKeys.Add(parentKey);
+            }
 
             int parentPid = TryGetCachedProcessId(parent);
             if (parentPid > 0 &&
                 parentPid != target.Pid &&
                 (target.ContentPid <= 0 || parentPid != target.ContentPid))
             {
-                return false;
+                result = false;
+                break;
             }
 
             long parentHwnd = TryGetCachedNativeWindowHandle(parent);
             if (parentHwnd != 0)
             {
-                return IsMatchingWindowHwnd(parentHwnd, target);
+                result = IsMatchingWindowHwnd(parentHwnd, target);
+                break;
             }
 
             current = parent;
         }
 
+        if (visitedKeys is not null && verifiedAncestors is not null)
+        {
+            for (int i = 0; i < visitedKeys.Count; i++)
+            {
+                verifiedAncestors[visitedKeys[i]] = result;
+            }
+        }
+
+        return result;
+    }
+
+    private static bool TryGetCachedRuntimeIdKey(IUIAutomationElement element, out RuntimeIdKey key)
+    {
+        int[] rid = UiaInteropHelpers.TryGetCachedRuntimeId(element);
+        if (rid.Length > 0)
+        {
+            key = new RuntimeIdKey(rid);
+            return true;
+        }
+
+        key = default;
         return false;
     }
 
@@ -415,9 +575,13 @@ public sealed partial class UiaEngine
         IUIAutomationElement hit,
         IUIAutomationTreeWalker walker,
         IUIAutomationCacheRequest pointCache,
+        IUIAutomationCacheRequest parentWalkCache,
         WindowIdentity target,
         ScreenPx screenPoint,
         List<object> comRefs,
+        bool includeValuePreview,
+        bool skipAncestorHwndWalk,
+        Dictionary<RuntimeIdKey, bool>? verifiedAncestors,
         out bool probeFailed,
         Func<IUIAutomationElement, bool, IUIAutomationElement>? wrapPointElementForTest = null)
     {
@@ -451,7 +615,8 @@ public sealed partial class UiaEngine
             }
 
             // 严禁仅凭 PID 跨顶层/弹出窗口提升父宿主，必须复核目标 HWND 归属。
-            if (!BelongsToTargetWindow(parent, walker, pointCache, target, comRefs))
+            if (!skipAncestorHwndWalk &&
+                !BelongsToTargetWindow(parent, walker, parentWalkCache, target, comRefs, verifiedAncestors))
             {
                 return null;
             }
@@ -464,7 +629,7 @@ public sealed partial class UiaEngine
                 target.Generation,
                 [],
                 siblingIndex: 0,
-                includeValuePreview: true,
+                includeValuePreview: includeValuePreview,
                 requireRuntimeIdReadSuccess: true);
             if (parentNode is null)
             {
@@ -567,4 +732,84 @@ public sealed partial class UiaEngine
         string.Equals(a.Fingerprint.AutomationId, b.Fingerprint.AutomationId, StringComparison.Ordinal) &&
         string.Equals(a.Fingerprint.Name, b.Fingerprint.Name, StringComparison.Ordinal) &&
         a.Fingerprint.Bounds == b.Fingerprint.Bounds;
+
+    private sealed class SnapshotLookupIndex
+    {
+        private readonly bool _isEmpty;
+        private readonly Dictionary<RuntimeIdKey, (ObservedElement? Single, int Count)> _byRuntimeId;
+        private readonly List<ObservedElement> _emptyRuntimeIdElements;
+
+        private SnapshotLookupIndex(
+            bool isEmpty,
+            Dictionary<RuntimeIdKey, (ObservedElement? Single, int Count)> byRuntimeId,
+            List<ObservedElement> emptyRuntimeIdElements)
+        {
+            _isEmpty = isEmpty;
+            _byRuntimeId = byRuntimeId;
+            _emptyRuntimeIdElements = emptyRuntimeIdElements;
+        }
+
+        public static SnapshotLookupIndex Build(IReadOnlyList<ObservedElement> snapshotElements)
+        {
+            if (snapshotElements.Count == 0)
+            {
+                return new SnapshotLookupIndex(true, new(), []);
+            }
+
+            var byRid = new Dictionary<RuntimeIdKey, (ObservedElement? Single, int Count)>(snapshotElements.Count);
+            var emptyRid = new List<ObservedElement>();
+
+            for (int i = 0; i < snapshotElements.Count; i++)
+            {
+                ObservedElement el = snapshotElements[i];
+                int[] rid = el.Fingerprint.RuntimeId;
+                if (rid.Length == 0)
+                {
+                    emptyRid.Add(el);
+                    continue;
+                }
+
+                var key = new RuntimeIdKey(rid);
+                if (byRid.TryGetValue(key, out (ObservedElement? Single, int Count) existing))
+                {
+                    byRid[key] = (null, existing.Count + 1);
+                }
+                else
+                {
+                    byRid[key] = (el, 1);
+                }
+            }
+
+            return new SnapshotLookupIndex(false, byRid, emptyRid);
+        }
+
+        public UiaSnapshotMatchOutcome MatchStrict(ObservedElement probed)
+        {
+            ObservedElement normalizedProbed = probed with { Ref = default };
+            if (_isEmpty)
+            {
+                return new UiaSnapshotMatchOutcome(null, UiaSnapshotMatchKind.NotInSnapshot);
+            }
+
+            if (normalizedProbed.Fingerprint.RuntimeId.Length > 0 &&
+                _byRuntimeId.TryGetValue(new RuntimeIdKey(normalizedProbed.Fingerprint.RuntimeId), out (ObservedElement? Single, int Count) entry))
+            {
+                if (entry.Count > 1)
+                {
+                    return new UiaSnapshotMatchOutcome(null, UiaSnapshotMatchKind.Ambiguous);
+                }
+
+                if (entry.Count == 1 && entry.Single is not null)
+                {
+                    return IsStructuralMatch(normalizedProbed, entry.Single)
+                        ? new UiaSnapshotMatchOutcome(entry.Single, UiaSnapshotMatchKind.UniqueMatch)
+                        : new UiaSnapshotMatchOutcome(null, UiaSnapshotMatchKind.NotInSnapshot);
+                }
+            }
+
+            return _emptyRuntimeIdElements.Count == 0
+                ? new UiaSnapshotMatchOutcome(null, UiaSnapshotMatchKind.NotInSnapshot)
+                : MatchEmptyRuntimeIdStructuralUnique(normalizedProbed, _emptyRuntimeIdElements);
+        }
+    }
 }

@@ -16,7 +16,7 @@ namespace PhantomWin.Ocr;
 /// 支持显式语言探测（缺失返回 <see cref="ErrorCode.ERR_OCR_LANGUAGE_MISSING"/>）、
 /// 大图带重叠切块与词框去重合并、小字 2x 双线性放大重识、中文去空格规范化及严格的 WinRT 非托管资源释放。
 /// </summary>
-public sealed class WindowsMediaOcrEngine : IOcrEngine, IDisposable
+public sealed partial class WindowsMediaOcrEngine : IOcrEngine, IDisposable
 {
     public const string DefaultLanguageTag = "zh-Hans";
     private const int MinTileDimensionPx = 64;
@@ -535,177 +535,6 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine, IDisposable
         return (lines, words);
     }
 
-    private async Task<(bool DidUpscale, int RegionCount)> EnhanceSmallTextRegionsAsync(
-        OcrEngine engine,
-        byte[] bgraPixels,
-        int fullWidth,
-        int fullHeight,
-        IReadOnlyList<OcrLineHit> initialLines,
-        List<InternalWord> wordPool,
-        int maxDim,
-        bool forceUpscale,
-        CancellationToken ct)
-    {
-        var candidateRegions = new List<ImageBufferHelper.PixelRegion>();
-
-        if (forceUpscale)
-        {
-            candidateRegions.Add(new ImageBufferHelper.PixelRegion(0, 0, fullWidth, fullHeight));
-        }
-        else
-        {
-            // 1. 对 1x 已识别但高度偏小的行做 2x 局部重识以提升准确率与字符完整性
-            foreach (OcrLineHit line in initialLines)
-            {
-                if (line.Height > 0 && line.Height < _options.SmallLineHeightThresholdPx)
-                {
-                    int padX = 16;
-                    int padY = Math.Max(8, line.Height / 2);
-                    int left = Math.Max(0, line.TopLeft.X - padX);
-                    int top = Math.Max(0, line.TopLeft.Y - padY);
-                    int right = Math.Min(fullWidth, line.BottomRight.X + padX);
-                    int bottom = Math.Min(fullHeight, line.BottomRight.Y + padY);
-                    if (right > left && bottom > top)
-                    {
-                        candidateRegions.Add(new ImageBufferHelper.PixelRegion(left, top, right - left, bottom - top));
-                    }
-                }
-            }
-
-            // 2. 扫描未覆盖的高对比度小字条带（捕捉 1x 因字号过小而整行漏识的文本）
-            List<ImageBufferHelper.PixelRegion> missedBands = ImageBufferHelper.FindMissedTextBands(
-                bgraPixels,
-                fullWidth,
-                fullHeight,
-                initialLines,
-                _options.SmallLineHeightThresholdPx);
-            candidateRegions.AddRange(missedBands);
-        }
-
-        if (candidateRegions.Count == 0)
-        {
-            return (false, 0);
-        }
-
-        List<ImageBufferHelper.PixelRegion> mergedRegions = MergeOverlappingRegions(candidateRegions, fullWidth, fullHeight);
-        int appliedCount = 0;
-
-        foreach (ImageBufferHelper.PixelRegion roi in mergedRegions)
-        {
-            ct.ThrowIfCancellationRequested();
-            List<InternalWord> upscaledWords = await RecognizeRegionUpscaled2xAsync(
-                engine,
-                bgraPixels,
-                fullWidth,
-                fullHeight,
-                roi,
-                maxDim,
-                ct).ConfigureAwait(false);
-
-            if (upscaledWords.Count > 0 && MergeUpscaledWordsIntoPool(wordPool, upscaledWords, roi))
-            {
-                appliedCount++;
-            }
-        }
-
-        if (appliedCount > 0)
-        {
-            List<InternalWord> deduped = DeduplicateWords(wordPool);
-            wordPool.Clear();
-            wordPool.AddRange(deduped);
-        }
-
-        return (appliedCount > 0, appliedCount);
-    }
-
-    private async Task<List<InternalWord>> RecognizeRegionUpscaled2xAsync(
-        OcrEngine engine,
-        byte[] bgraPixels,
-        int fullWidth,
-        int fullHeight,
-        ImageBufferHelper.PixelRegion roi,
-        int maxDim,
-        CancellationToken ct)
-    {
-        int maxRoiDimFor2x = Math.Max(MinTileDimensionPx, maxDim / 2);
-        if (roi.Width <= maxRoiDimFor2x && roi.Height <= maxRoiDimFor2x)
-        {
-            return await RecognizeSingle2xChunkAsync(engine, bgraPixels, fullWidth, fullHeight, roi, ct).ConfigureAwait(false);
-        }
-
-        int subOverlap = Math.Min(_options.TileOverlapPx / 2, Math.Max(16, maxRoiDimFor2x / 4));
-        List<ImageBufferHelper.PixelRegion> subTiles = BuildTileGrid(roi.Width, roi.Height, maxRoiDimFor2x, subOverlap);
-        var combined = new List<InternalWord>(32);
-
-        foreach (ImageBufferHelper.PixelRegion localTile in subTiles)
-        {
-            ct.ThrowIfCancellationRequested();
-            var globalTile = new ImageBufferHelper.PixelRegion(
-                roi.X + localTile.X,
-                roi.Y + localTile.Y,
-                localTile.Width,
-                localTile.Height);
-
-            List<InternalWord> chunkWords = await RecognizeSingle2xChunkAsync(
-                engine,
-                bgraPixels,
-                fullWidth,
-                fullHeight,
-                globalTile,
-                ct).ConfigureAwait(false);
-            combined.AddRange(chunkWords);
-        }
-
-        return DeduplicateWords(combined);
-    }
-
-    private static async Task<List<InternalWord>> RecognizeSingle2xChunkAsync(
-        OcrEngine engine,
-        byte[] bgraPixels,
-        int fullWidth,
-        int fullHeight,
-        ImageBufferHelper.PixelRegion roi,
-        CancellationToken ct)
-    {
-        OcrResult ocrResult;
-        using (SoftwareBitmap upscaledBitmap = ImageBufferHelper.CreateUpscaled2xSoftwareBitmap(
-                   bgraPixels,
-                   fullWidth,
-                   fullHeight,
-                   roi,
-                   BitmapAlphaMode.Ignore))
-        {
-            ocrResult = await RecognizeBitmapAsync(engine, upscaledBitmap, ct).ConfigureAwait(false);
-        }
-
-        var words = new List<InternalWord>(ocrResult.Lines.Count * 4);
-        foreach (OcrLine ocrLine in ocrResult.Lines)
-        {
-            foreach (OcrWord word in ocrLine.Words)
-            {
-                RectBox box = ProjectWordBox(
-                    word.BoundingRect,
-                    scaleFactor: 2.0,
-                    offsetX: roi.X,
-                    offsetY: roi.Y,
-                    clampMaxX: roi.X + roi.Width,
-                    clampMaxY: roi.Y + roi.Height);
-
-                if (box.IsEmpty || string.IsNullOrWhiteSpace(word.Text))
-                {
-                    continue;
-                }
-
-                bool touchesLeft = CheckTouchesLeftCutEdge(box, roi);
-                bool touchesRight = CheckTouchesRightCutEdge(box, roi, fullWidth);
-                bool touchesCut = touchesLeft || touchesRight || CheckTouchesVerticalCutEdge(box, roi, fullHeight);
-                words.Add(new InternalWord(word.Text, box, WasUpscaled2x: true, touchesCut, touchesLeft, touchesRight));
-            }
-        }
-
-        return words;
-    }
-
     private static async Task<OcrResult> RecognizeBitmapAsync(
         OcrEngine engine,
         SoftwareBitmap bitmap,
@@ -798,82 +627,6 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine, IDisposable
                (tile.Y + tile.Height < fullHeight && box.Bottom >= tile.Y + tile.Height - margin);
     }
 
-    private static List<ImageBufferHelper.PixelRegion> MergeOverlappingRegions(
-        List<ImageBufferHelper.PixelRegion> regions,
-        int fullWidth,
-        int fullHeight)
-    {
-        var merged = new List<ImageBufferHelper.PixelRegion>(regions.Count);
-        foreach (ImageBufferHelper.PixelRegion candidate in regions)
-        {
-            bool absorbed = false;
-            for (int i = 0; i < merged.Count; i++)
-            {
-                ImageBufferHelper.PixelRegion cur = merged[i];
-                int iLeft = Math.Max(cur.X, candidate.X);
-                int iTop = Math.Max(cur.Y, candidate.Y);
-                int iRight = Math.Min(cur.X + cur.Width, candidate.X + candidate.Width);
-                int iBottom = Math.Min(cur.Y + cur.Height, candidate.Y + candidate.Height);
-
-                if (iRight > iLeft && iBottom > iTop)
-                {
-                    int uLeft = Math.Max(0, Math.Min(cur.X, candidate.X));
-                    int uTop = Math.Max(0, Math.Min(cur.Y, candidate.Y));
-                    int uRight = Math.Min(fullWidth, Math.Max(cur.X + cur.Width, candidate.X + candidate.Width));
-                    int uBottom = Math.Min(fullHeight, Math.Max(cur.Y + cur.Height, candidate.Y + candidate.Height));
-                    merged[i] = new ImageBufferHelper.PixelRegion(uLeft, uTop, uRight - uLeft, uBottom - uTop);
-                    absorbed = true;
-                    break;
-                }
-            }
-
-            if (!absorbed)
-            {
-                merged.Add(candidate);
-            }
-        }
-
-        return merged;
-    }
-
-    private static bool MergeUpscaledWordsIntoPool(
-        List<InternalWord> wordPool,
-        List<InternalWord> upscaledWords,
-        ImageBufferHelper.PixelRegion roi)
-    {
-        var existingInsideRoi = new List<InternalWord>();
-        foreach (InternalWord existing in wordPool)
-        {
-            if (BoxesOverlap(existing.Box, new RectBox(roi.X, roi.Y, roi.X + roi.Width, roi.Y + roi.Height)))
-            {
-                existingInsideRoi.Add(existing);
-            }
-        }
-
-        int existingChars = existingInsideRoi.Sum(w => CountNonWhitespace(w.Text));
-        int upscaledChars = upscaledWords.Sum(w => CountNonWhitespace(w.Text));
-
-        // 小尺寸行（< SmallLineHeightThresholdPx）在 1x 下常把左右结构汉字拆成多个偏旁字符导致字数虚高，
-        // 只要 2x 放大重识产出非空且覆盖充分（>= 原字符数 65%），即以高分辨率 2x 结果替换该区域内的 1x 词框。
-        if (existingInsideRoi.Count == 0 ||
-            (upscaledChars > 0 && upscaledChars * 100 >= existingChars * 65))
-        {
-            if (existingInsideRoi.Count > 0)
-            {
-                wordPool.RemoveAll(w =>
-                    BoxesOverlap(w.Box, new RectBox(roi.X, roi.Y, roi.X + roi.Width, roi.Y + roi.Height)) &&
-                    upscaledWords.Any(u =>
-                        ComputeOverlapRatio(w.Box, u.Box) >= 0.25 ||
-                        HasSameBaselineOverlap(w.Box, u.Box)));
-            }
-
-            wordPool.AddRange(upscaledWords);
-            return true;
-        }
-
-        return false;
-    }
-
     private static List<InternalWord> DeduplicateWords(List<InternalWord> words)
     {
         if (words.Count <= 1)
@@ -928,8 +681,10 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine, IDisposable
                     break;
                 }
 
-                // 3. 标准重叠去重
-                if (iou >= 0.45 || minOverlap >= 0.60)
+                // 3. 标准重叠去重（同文词框在跨瓦片切缝可能产生数像素偏移，允许 >= 0.45 最小面积重叠去重）
+                if (iou >= 0.45 ||
+                    minOverlap >= 0.60 ||
+                    (minOverlap >= 0.45 && string.Equals(candidate.Text, existing.Text, StringComparison.OrdinalIgnoreCase)))
                 {
                     if (AreDuplicateOrTruncatedTexts(candidate.Text, existing.Text) || iou >= 0.50)
                     {

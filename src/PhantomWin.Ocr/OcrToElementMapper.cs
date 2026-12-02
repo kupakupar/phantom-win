@@ -10,7 +10,7 @@ namespace PhantomWin.Ocr;
 /// OCR 视觉识别区域到屏幕坐标及 UIA 可交互元素的映射与交叉确认绑定器。
 /// 严格执行裁决 #21：M2 不开放纯坐标点击，任何多候选重叠、文本歧义、重复绑定或无法与 UIA 可交互元素交叉确认的 OCR 结果均被拒收。
 /// </summary>
-public sealed class OcrToElementMapper
+public sealed partial class OcrToElementMapper
 {
     private readonly OcrBindingOptions _options;
 
@@ -190,30 +190,15 @@ public sealed class OcrToElementMapper
         IReadOnlyList<ObservedElement>? candidateElements,
         FrameTrust frameTrust,
         long? expectedWindowGeneration,
-        CancellationToken ct)
+        CancellationToken ct,
+        CandidateSnapshotIndex? prebuiltIndex = null)
     {
         ct.ThrowIfCancellationRequested();
         MappedOcrRegion region = MapRegion(text, topLeft, bottomRight, geometry);
 
-        if (frameTrust != FrameTrust.Trusted)
+        if (TryPreValidateRegion(region, topLeft, bottomRight, frameTrust, out OcrBoundTarget? preRejected))
         {
-            return Reject(
-                region,
-                OcrBindingRejectionReason.UntrustedFrame,
-                ErrorCode.ERR_UNVERIFIED_COMBINATION,
-                $"抓屏帧信任度为 {frameTrust}，非 Trusted 帧绝不允许生成 OCR 可操作目标。");
-        }
-
-        if (string.IsNullOrWhiteSpace(region.NormalizedText) ||
-            topLeft.X >= bottomRight.X ||
-            topLeft.Y >= bottomRight.Y ||
-            region.ScreenBounds.IsEmpty)
-        {
-            return Reject(
-                region,
-                OcrBindingRejectionReason.InvalidOcrRegion,
-                ErrorCode.ERR_INVALID_ARGUMENT,
-                $"OCR 文本或边界框无效: text='{region.NormalizedText}', frame=[{topLeft}..{bottomRight}]。");
+            return preRejected!;
         }
 
         Func<ScreenPx, CancellationToken, Task<UiaPointProbeResult>>? effectiveProbe =
@@ -238,14 +223,92 @@ public sealed class OcrToElementMapper
                 "未提供 ElementFromPoint 探针或候选 UIA 元素，无法完成交叉确认。");
         }
 
-        // 1. 通过 ElementFromPoint 在中心点及横向分位点探测，防止跨控件/跨窗口/快照外文本框误绑定。
-        bool hasPointProbe = effectiveProbe is not null;
-        ObservedElement? pointHit = null;
-        var multiProbeInteractiveHits = new List<ObservedElement>();
+        UiaPointProbeResult? centerProbe = null;
+        List<(ScreenPx Point, UiaPointProbeResult Result)>? sideProbes = null;
 
         if (effectiveProbe is not null)
         {
-            UiaPointProbeResult centerProbe = await effectiveProbe(region.ScreenCenter, ct).ConfigureAwait(false);
+            centerProbe = await effectiveProbe(region.ScreenCenter, ct).ConfigureAwait(false);
+
+            if (region.ScreenBounds.Width >= _options.MultiProbeMinWidthPx)
+            {
+                int leftProbeX = region.ScreenBounds.Left + (region.ScreenBounds.Width / 4);
+                int rightProbeX = region.ScreenBounds.Right - (region.ScreenBounds.Width / 4);
+                int[] sideProbeXs = [leftProbeX, rightProbeX];
+                foreach (int sideX in sideProbeXs)
+                {
+                    if (Math.Abs(sideX - region.ScreenCenter.X) < 4)
+                    {
+                        continue;
+                    }
+
+                    var sidePt = new ScreenPx(sideX, region.ScreenCenter.Y);
+                    UiaPointProbeResult sideResult = await effectiveProbe(sidePt, ct).ConfigureAwait(false);
+                    sideProbes ??= new List<(ScreenPx, UiaPointProbeResult)>(2);
+                    sideProbes.Add((sidePt, sideResult));
+                }
+            }
+        }
+
+        CandidateSnapshotIndex? index = prebuiltIndex
+            ?? (candidateElements is not null ? CandidateSnapshotIndex.Build(candidateElements, expectedWindowGeneration) : null);
+
+        return EvaluateProbesAndFinalize(
+            region,
+            hasPointProbe: effectiveProbe is not null,
+            centerProbe,
+            sideProbes,
+            index,
+            expectedWindowGeneration);
+    }
+
+    private bool TryPreValidateRegion(
+        MappedOcrRegion region,
+        FramePx topLeft,
+        FramePx bottomRight,
+        FrameTrust frameTrust,
+        out OcrBoundTarget? rejected)
+    {
+        if (frameTrust != FrameTrust.Trusted)
+        {
+            rejected = Reject(
+                region,
+                OcrBindingRejectionReason.UntrustedFrame,
+                ErrorCode.ERR_UNVERIFIED_COMBINATION,
+                $"抓屏帧信任度为 {frameTrust}，非 Trusted 帧绝不允许生成 OCR 可操作目标。");
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(region.NormalizedText) ||
+            topLeft.X >= bottomRight.X ||
+            topLeft.Y >= bottomRight.Y ||
+            region.ScreenBounds.IsEmpty)
+        {
+            rejected = Reject(
+                region,
+                OcrBindingRejectionReason.InvalidOcrRegion,
+                ErrorCode.ERR_INVALID_ARGUMENT,
+                $"OCR 文本或边界框无效: text='{region.NormalizedText}', frame=[{topLeft}..{bottomRight}]。");
+            return true;
+        }
+
+        rejected = null;
+        return false;
+    }
+
+    private OcrBoundTarget EvaluateProbesAndFinalize(
+        MappedOcrRegion region,
+        bool hasPointProbe,
+        UiaPointProbeResult? centerProbe,
+        List<(ScreenPx Point, UiaPointProbeResult Result)>? sideProbes,
+        CandidateSnapshotIndex? candidateIndex,
+        long? expectedWindowGeneration)
+    {
+        ObservedElement? pointHit = null;
+
+        if (hasPointProbe && centerProbe is not null)
+        {
+            var multiProbeInteractiveHits = new List<ObservedElement>();
             if (centerProbe.Status == UiaPointProbeStatus.Hit && centerProbe.Element is not null)
             {
                 pointHit = centerProbe.Element;
@@ -266,21 +329,11 @@ public sealed class OcrToElementMapper
                 AddDistinctElement(distinctProbeElements, centerProbe.Element);
             }
 
-            if (region.ScreenBounds.Width >= _options.MultiProbeMinWidthPx)
+            if (sideProbes is not null)
             {
-                int leftProbeX = region.ScreenBounds.Left + (region.ScreenBounds.Width / 4);
-                int rightProbeX = region.ScreenBounds.Right - (region.ScreenBounds.Width / 4);
-
-                int[] sideProbeXs = [leftProbeX, rightProbeX];
-                foreach (int sideX in sideProbeXs)
+                for (int i = 0; i < sideProbes.Count; i++)
                 {
-                    if (Math.Abs(sideX - region.ScreenCenter.X) < 4)
-                    {
-                        continue;
-                    }
-
-                    var sidePt = new ScreenPx(sideX, region.ScreenCenter.Y);
-                    UiaPointProbeResult sideProbe = await effectiveProbe(sidePt, ct).ConfigureAwait(false);
+                    (ScreenPx sidePt, UiaPointProbeResult sideProbe) = sideProbes[i];
                     AddDistinctElement(distinctProbeElements, sideProbe.Element);
 
                     if (sideProbe.Status == UiaPointProbeStatus.Hit && sideProbe.Element is not null)
@@ -404,12 +457,17 @@ public sealed class OcrToElementMapper
             }
         }
 
-        // 2. 在候选 UIA 列表中排查空间重叠多候选与代数一致性。
+        // 2. 在候选 UIA 列表中排查空间重叠多候选与代数一致性（借助预建索引避免 O(N×M) 全表扫描）。
         var spatialInteractiveCandidates = new List<ObservedElement>();
-        if (candidateElements is not null && candidateElements.Count > 0)
+        if (candidateIndex is not null && candidateIndex.AllCandidates.Count > 0)
         {
-            foreach (ObservedElement candidate in candidateElements)
+            IReadOnlyList<ObservedElement> scanSource = candidateIndex.HasGenerationMismatch
+                ? candidateIndex.AllCandidates
+                : candidateIndex.InteractiveCandidates;
+
+            for (int i = 0; i < scanSource.Count; i++)
             {
+                ObservedElement candidate = scanSource[i];
                 bool containsCenter = ContainsPoint(candidate.Fingerprint.Bounds, region.ScreenCenter, _options.BoundsHitTolerancePx);
                 bool overlapsBox = ComputeOverlapOverSmaller(candidate.Fingerprint.Bounds, region.ScreenBounds) >= 0.25;
                 if (!containsCenter && !overlapsBox)
@@ -483,27 +541,10 @@ public sealed class OcrToElementMapper
                 $"UIA 元素 {resolved.Ref} 窗口代数已过期 (期望 {expectedWindowGeneration.Value}，实际 {resolved.Fingerprint.WindowGeneration})。");
         }
 
-        if (candidateElements is not null)
+        if (candidateIndex is not null)
         {
-            ObservedElement? matchedByRef = null;
-            int refMatchCount = 0;
-            int runtimeIdMatchCount = 0;
-
-            foreach (ObservedElement candidate in candidateElements)
-            {
-                if (candidate.Ref == resolved.Ref)
-                {
-                    matchedByRef = candidate;
-                    refMatchCount++;
-                }
-
-                if (resolved.Fingerprint.RuntimeId.Length > 0 &&
-                    candidate.Fingerprint.RuntimeId.Length > 0 &&
-                    candidate.Fingerprint.RuntimeId.AsSpan().SequenceEqual(resolved.Fingerprint.RuntimeId))
-                {
-                    runtimeIdMatchCount++;
-                }
-            }
+            (ObservedElement? matchedByRef, int refMatchCount) = candidateIndex.LookupByRef(resolved.Ref);
+            int runtimeIdMatchCount = candidateIndex.GetRuntimeIdCount(resolved.Fingerprint.RuntimeId);
 
             if (refMatchCount != 1 || matchedByRef is null)
             {
@@ -615,130 +656,6 @@ public sealed class OcrToElementMapper
     }
 
     /// <summary>
-    /// 批量交叉确认一帧中的多条 OCR 结果，并自动拒收指向同一个 UIA 元素的重复或冲突绑定。
-    /// </summary>
-    public Task<IReadOnlyList<OcrBoundTarget>> BindBatchAsync(
-        IReadOnlyList<OcrLineHit> hits,
-        FrameGeometry geometry,
-        UiaElementFromPointAsync? elementFromPointAsync = null,
-        IReadOnlyList<ObservedElement>? candidateElements = null,
-        FrameTrust frameTrust = FrameTrust.Trusted,
-        long? expectedWindowGeneration = null,
-        CancellationToken ct = default) =>
-        BindBatchCoreAsync(
-            hits,
-            geometry,
-            elementFromPointAsync,
-            detailedPointProbeAsync: null,
-            candidateElements,
-            frameTrust,
-            expectedWindowGeneration,
-            ct);
-
-    /// <summary>
-    /// 批量交叉确认一帧中的多条 OCR 结果（使用带明确边界状态的详细 UIA 点位探针）。
-    /// </summary>
-    public Task<IReadOnlyList<OcrBoundTarget>> BindBatchAsync(
-        IReadOnlyList<OcrLineHit> hits,
-        FrameGeometry geometry,
-        UiaDetailedPointProbeAsync detailedPointProbeAsync,
-        IReadOnlyList<ObservedElement>? candidateElements = null,
-        FrameTrust frameTrust = FrameTrust.Trusted,
-        long? expectedWindowGeneration = null,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(detailedPointProbeAsync);
-        return BindBatchCoreAsync(
-            hits,
-            geometry,
-            elementFromPointAsync: null,
-            detailedPointProbeAsync,
-            candidateElements,
-            frameTrust,
-            expectedWindowGeneration,
-            ct);
-    }
-
-    private async Task<IReadOnlyList<OcrBoundTarget>> BindBatchCoreAsync(
-        IReadOnlyList<OcrLineHit> hits,
-        FrameGeometry geometry,
-        UiaElementFromPointAsync? elementFromPointAsync,
-        UiaDetailedPointProbeAsync? detailedPointProbeAsync,
-        IReadOnlyList<ObservedElement>? candidateElements,
-        FrameTrust frameTrust,
-        long? expectedWindowGeneration,
-        CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(hits);
-        if (hits.Count == 0)
-        {
-            return Array.Empty<OcrBoundTarget>();
-        }
-
-        var rawResults = new OcrBoundTarget[hits.Count];
-        for (int i = 0; i < hits.Count; i++)
-        {
-            rawResults[i] = await BindCoreAsync(
-                hits[i].Text,
-                hits[i].TopLeft,
-                hits[i].BottomRight,
-                geometry,
-                elementFromPointAsync,
-                detailedPointProbeAsync,
-                candidateElements,
-                frameTrust,
-                expectedWindowGeneration,
-                ct).ConfigureAwait(false);
-        }
-
-        if (!_options.RejectDuplicateTargetClaims)
-        {
-            return rawResults;
-        }
-
-        // 检查是否有多个不同的 OCR 结果映射到同一 UIA 元素，若有则全部标为重复歧义并拒收。
-        var claimsByElementKey = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        for (int i = 0; i < rawResults.Length; i++)
-        {
-            OcrBoundTarget item = rawResults[i];
-            if (!item.IsActionable || item.Target is null)
-            {
-                continue;
-            }
-
-            string key = BuildElementIdentityKey(item.Target);
-            if (!claimsByElementKey.TryGetValue(key, out List<int>? indices))
-            {
-                indices = new List<int>(2);
-                claimsByElementKey[key] = indices;
-            }
-
-            indices.Add(i);
-        }
-
-        foreach (List<int> indices in claimsByElementKey.Values)
-        {
-            if (indices.Count <= 1)
-            {
-                continue;
-            }
-
-            foreach (int idx in indices)
-            {
-                OcrBoundTarget dup = rawResults[idx];
-                rawResults[idx] = Reject(
-                    dup.Region,
-                    OcrBindingRejectionReason.DuplicateOcrResult,
-                    ErrorCode.ERR_AMBIGUOUS_TARGET,
-                    $"存在 {indices.Count} 条重复/冲突 OCR 结果同时映射到 UIA 元素 {dup.Target!.Ref}，已按安全策略拒收。",
-                    [dup.Target]);
-            }
-        }
-
-        return rawResults;
-    }
-
-    /// <summary>
     /// 按文本查询在整帧 OCR 结果中定位唯一可操作的 UIA 目标；
     /// 若命中 0 条或 >= 2 条同文本歧义目标，绝不生成可操作目标。
     /// </summary>
@@ -757,6 +674,7 @@ public sealed class OcrToElementMapper
             geometry,
             elementFromPointAsync,
             detailedPointProbeAsync: null,
+            batchDetailedPointProbeAsync: null,
             candidateElements,
             frameTrust,
             expectedWindowGeneration,
@@ -782,6 +700,34 @@ public sealed class OcrToElementMapper
             geometry,
             elementFromPointAsync: null,
             detailedPointProbeAsync,
+            batchDetailedPointProbeAsync: null,
+            candidateElements,
+            frameTrust,
+            expectedWindowGeneration,
+            ct);
+    }
+
+    /// <summary>
+    /// 按文本查询在整帧 OCR 结果中定位唯一可操作的 UIA 目标（使用批量 UIA 点位探针）。
+    /// </summary>
+    public Task<OcrBoundTarget> FindUniqueByTextAsync(
+        string queryText,
+        IReadOnlyList<OcrLineHit> hits,
+        FrameGeometry geometry,
+        UiaBatchDetailedPointProbeAsync batchDetailedPointProbeAsync,
+        IReadOnlyList<ObservedElement>? candidateElements = null,
+        FrameTrust frameTrust = FrameTrust.Trusted,
+        long? expectedWindowGeneration = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(batchDetailedPointProbeAsync);
+        return FindUniqueByTextCoreAsync(
+            queryText,
+            hits,
+            geometry,
+            elementFromPointAsync: null,
+            detailedPointProbeAsync: null,
+            batchDetailedPointProbeAsync,
             candidateElements,
             frameTrust,
             expectedWindowGeneration,
@@ -794,6 +740,7 @@ public sealed class OcrToElementMapper
         FrameGeometry geometry,
         UiaElementFromPointAsync? elementFromPointAsync,
         UiaDetailedPointProbeAsync? detailedPointProbeAsync,
+        UiaBatchDetailedPointProbeAsync? batchDetailedPointProbeAsync,
         IReadOnlyList<ObservedElement>? candidateElements,
         FrameTrust frameTrust,
         long? expectedWindowGeneration,
@@ -835,17 +782,33 @@ public sealed class OcrToElementMapper
                 $"文本 '{normalizedQuery}' 在当前帧 OCR 中匹配到 {matchingHits.Count} 处歧义候选区域，拒绝自动择一操作。");
         }
 
-        OcrBoundTarget bound = await BindCoreAsync(
-            matchingHits[0].Text,
-            matchingHits[0].TopLeft,
-            matchingHits[0].BottomRight,
-            geometry,
-            elementFromPointAsync,
-            detailedPointProbeAsync,
-            candidateElements,
-            frameTrust,
-            expectedWindowGeneration,
-            ct).ConfigureAwait(false);
+        OcrBoundTarget bound;
+        if (batchDetailedPointProbeAsync is not null)
+        {
+            IReadOnlyList<OcrBoundTarget> singleBatch = await BindBatchAsync(
+                [matchingHits[0]],
+                geometry,
+                batchDetailedPointProbeAsync,
+                candidateElements,
+                frameTrust,
+                expectedWindowGeneration,
+                ct).ConfigureAwait(false);
+            bound = singleBatch[0];
+        }
+        else
+        {
+            bound = await BindCoreAsync(
+                matchingHits[0].Text,
+                matchingHits[0].TopLeft,
+                matchingHits[0].BottomRight,
+                geometry,
+                elementFromPointAsync,
+                detailedPointProbeAsync,
+                candidateElements,
+                frameTrust,
+                expectedWindowGeneration,
+                ct).ConfigureAwait(false);
+        }
 
         if (bound.IsActionable && candidateElements is not null && candidateElements.Count > 0)
         {
@@ -863,7 +826,10 @@ public sealed class OcrToElementMapper
                 }
             }
 
-            if (uiaTextMatches > 1 && elementFromPointAsync is null && detailedPointProbeAsync is null)
+            if (uiaTextMatches > 1 &&
+                elementFromPointAsync is null &&
+                detailedPointProbeAsync is null &&
+                batchDetailedPointProbeAsync is null)
             {
                 return Reject(
                     bound.Region,

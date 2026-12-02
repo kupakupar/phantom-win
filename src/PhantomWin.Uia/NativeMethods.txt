@@ -36,3 +36,4 @@ SafeArrayAccessData
 SafeArrayUnaccessData
 GetAncestor
 GET_ANCESTOR_FLAGS
+WindowFromPoint

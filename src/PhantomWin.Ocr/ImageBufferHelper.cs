@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using Windows.Foundation;
 using Windows.Graphics.Imaging;
@@ -6,7 +7,7 @@ using WinRT;
 namespace PhantomWin.Ocr;
 
 /// <summary>
-/// 高性能 BGRA 位图裁剪、2x 双线性放大与 <see cref="SoftwareBitmap"/> 零额外拷贝填充辅助类。
+/// 高性能 BGRA 位图裁剪、2x Catmull-Rom 放大与多 ROI 合图 <see cref="SoftwareBitmap"/> 零额外拷贝填充辅助类。
 /// </summary>
 internal static unsafe class ImageBufferHelper
 {
@@ -20,6 +21,50 @@ internal static unsafe class ImageBufferHelper
     }
 
     internal readonly record struct PixelRegion(int X, int Y, int Width, int Height);
+
+    internal readonly record struct BgraColor(byte B, byte G, byte R, byte A)
+    {
+        public int Luminance => ((R * 77) + (G * 150) + (B * 29)) >> 8;
+    }
+
+    internal readonly record struct AtlasSlot(
+        PixelRegion SourceRegion,
+        int DestX,
+        int DestY,
+        int DestWidth,
+        int DestHeight,
+        int BandTop,
+        int BandBottom,
+        BgraColor BackgroundColor,
+        bool FromInitialSmallLine);
+
+    /// <summary>
+    /// 采样 ROI 四角像素中值/均值作为背景填充色，避免合图边缘产生锐利伪边框干扰 WinRT OCR 二值化。
+    /// </summary>
+    internal static BgraColor SampleBorderColor(
+        ReadOnlySpan<byte> bgraPixels,
+        int fullWidth,
+        int fullHeight,
+        PixelRegion region)
+    {
+        ValidateRegion(bgraPixels.Length, fullWidth, fullHeight, region);
+
+        int x0 = region.X;
+        int x1 = region.X + region.Width - 1;
+        int y0 = region.Y;
+        int y1 = region.Y + region.Height - 1;
+        int stride = fullWidth * 4;
+
+        int i00 = (y0 * stride) + (x0 * 4);
+        int i10 = (y0 * stride) + (x1 * 4);
+        int i01 = (y1 * stride) + (x0 * 4);
+        int i11 = (y1 * stride) + (x1 * 4);
+
+        byte b = (byte)((bgraPixels[i00] + bgraPixels[i10] + bgraPixels[i01] + bgraPixels[i11] + 2) >> 2);
+        byte g = (byte)((bgraPixels[i00 + 1] + bgraPixels[i10 + 1] + bgraPixels[i01 + 1] + bgraPixels[i11 + 1] + 2) >> 2);
+        byte r = (byte)((bgraPixels[i00 + 2] + bgraPixels[i10 + 2] + bgraPixels[i01 + 2] + bgraPixels[i11 + 2] + 2) >> 2);
+        return new BgraColor(b, g, r, 255);
+    }
 
     /// <summary>
     /// 从原始 BGRA8 缓冲直接裁剪子矩形并写入新分配的 <see cref="SoftwareBitmap"/>。
@@ -105,85 +150,216 @@ internal static unsafe class ImageBufferHelper
                 throw new InvalidOperationException("放大后的 SoftwareBitmap 内存缓冲容量不足。");
             }
 
-            int srcStride = fullWidth * 4;
-            int maxLocalX = region.Width - 1;
-            int maxLocalY = region.Height - 1;
-
-            // 预计算 Catmull-Rom 1D 核（固定 2x 采样点 t = 0.25 与 t = 0.75，以 1024 为定点数基底）
-            // a = -0.5：t=0.25 -> [-72, 888, 248, -40] / 1024; t=0.75 -> [-40, 248, 888, -72] / 1024
-            int[] xBase = new int[dstWidth];
-            int[] xEvenFlag = new int[dstWidth];
-            for (int dx = 0; dx < dstWidth; dx++)
+            fixed (byte* srcPinned = bgraPixels)
             {
-                double sx = ((dx + 0.5) * 0.5) - 0.5;
-                int ix = (int)Math.Floor(sx);
-                xBase[dx] = ix;
-                xEvenFlag[dx] = (dx & 1) == 0 ? 1 : 0;
+                Upscale2xCatmullRomInto(
+                    srcPinned,
+                    fullWidth * 4,
+                    region,
+                    dstBase,
+                    plane.StartIndex,
+                    plane.Stride,
+                    dstOffsetX: 0,
+                    dstOffsetY: 0,
+                    ignoreAlpha: alphaMode == BitmapAlphaMode.Ignore);
             }
 
-            // 中间行缓冲（按 16-bit 有符号存储水平插值结果，避免垂直重复计算）
-            int bufStride = checked(dstWidth * 4);
-            short[] horizBuffer = new short[checked(region.Height * bufStride)];
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
 
+    /// <summary>
+    /// 将多个小字 ROI 按 2x Catmull-Rom 放大并拼接为单张垂直条带合图 <see cref="SoftwareBitmap"/>，
+    /// 每条带使用对应 ROI 四角采样背景色填充留白，使单次 WinRT OCR 即可完成多区域放大重识。
+    /// </summary>
+    internal static SoftwareBitmap CreateUpscaled2xAtlasSoftwareBitmap(
+        ReadOnlySpan<byte> bgraPixels,
+        int fullWidth,
+        int fullHeight,
+        IReadOnlyList<AtlasSlot> slots,
+        int atlasWidth,
+        int atlasHeight,
+        BitmapAlphaMode alphaMode = BitmapAlphaMode.Ignore)
+    {
+        ArgumentNullException.ThrowIfNull(slots);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(atlasWidth);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(atlasHeight);
+
+        var bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, atlasWidth, atlasHeight, alphaMode);
+        try
+        {
+            using BitmapBuffer buffer = bitmap.LockBuffer(BitmapBufferAccessMode.Write);
+            BitmapPlaneDescription plane = buffer.GetPlaneDescription(0);
+            using IMemoryBufferReference reference = buffer.CreateReference();
+
+            IMemoryBufferByteAccess byteAccess = reference.As<IMemoryBufferByteAccess>();
+            int hr = byteAccess.GetBuffer(out byte* dstBase, out uint capacity);
+            Marshal.ThrowExceptionForHR(hr);
+
+            int rowBytes = atlasWidth * 4;
+            long requiredEnd = plane.StartIndex + ((long)(atlasHeight - 1) * plane.Stride) + rowBytes;
+            if (dstBase == null || capacity < requiredEnd)
+            {
+                throw new InvalidOperationException("合图 SoftwareBitmap 内存缓冲容量不足。");
+            }
+
+            bool ignoreAlpha = alphaMode == BitmapAlphaMode.Ignore;
             fixed (byte* srcPinned = bgraPixels)
+            {
+                int srcStride = fullWidth * 4;
+                for (int s = 0; s < slots.Count; s++)
+                {
+                    AtlasSlot slot = slots[s];
+                    ValidateRegion(bgraPixels.Length, fullWidth, fullHeight, slot.SourceRegion);
+
+                    // 以该 ROI 四角采样背景色填充整个水平条带 [BandTop .. BandBottom)，消除合图边界色差干扰
+                    uint bgPacked = (uint)slot.BackgroundColor.B
+                        | ((uint)slot.BackgroundColor.G << 8)
+                        | ((uint)slot.BackgroundColor.R << 16)
+                        | ((uint)(ignoreAlpha ? 255 : slot.BackgroundColor.A) << 24);
+
+                    int bandTop = Math.Clamp(slot.BandTop, 0, atlasHeight);
+                    int bandBottom = Math.Clamp(slot.BandBottom, bandTop, atlasHeight);
+                    for (int y = bandTop; y < bandBottom; y++)
+                    {
+                        uint* dstRow = (uint*)(dstBase + plane.StartIndex + ((long)y * plane.Stride));
+                        new Span<uint>(dstRow, atlasWidth).Fill(bgPacked);
+                    }
+
+                    Upscale2xCatmullRomInto(
+                        srcPinned,
+                        srcStride,
+                        slot.SourceRegion,
+                        dstBase,
+                        plane.StartIndex,
+                        plane.Stride,
+                        slot.DestX,
+                        slot.DestY,
+                        ignoreAlpha);
+                }
+            }
+
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
+
+    private static void Upscale2xCatmullRomInto(
+        byte* srcPinned,
+        int srcStride,
+        PixelRegion region,
+        byte* dstBase,
+        int dstStartIndex,
+        int dstStride,
+        int dstOffsetX,
+        int dstOffsetY,
+        bool ignoreAlpha)
+    {
+        int w = region.Width;
+        int h = region.Height;
+        int dstWidth = checked(w * 2);
+        int dstHeight = checked(h * 2);
+        int maxLocalX = w - 1;
+        int maxLocalY = h - 1;
+        int channels = ignoreAlpha ? 3 : 4;
+        int bufStride = checked(dstWidth * channels);
+        int requiredShorts = checked(h * bufStride);
+
+        short[] horizBuffer = ArrayPool<short>.Shared.Rent(requiredShorts);
+        try
+        {
             fixed (short* hBuf = horizBuffer)
             {
-                for (int sy = 0; sy < region.Height; sy++)
+                // 1. 水平 2x Catmull-Rom 滤波（a=-0.5 定点 1024 基底：t=0.25 -> [-72,888,248,-40], t=0.75 -> [-40,248,888,-72]）
+                for (int sy = 0; sy < h; sy++)
                 {
                     byte* srcRow = srcPinned + ((long)(region.Y + sy) * srcStride) + ((long)region.X * 4);
                     short* hRow = hBuf + ((long)sy * bufStride);
 
-                    for (int dx = 0; dx < dstWidth; dx++)
+                    if (ignoreAlpha && w >= 4)
                     {
-                        int ix = xBase[dx];
-                        int xm1 = Math.Clamp(ix - 1, 0, maxLocalX) * 4;
-                        int x0 = Math.Clamp(ix, 0, maxLocalX) * 4;
-                        int x1 = Math.Clamp(ix + 1, 0, maxLocalX) * 4;
-                        int x2 = Math.Clamp(ix + 2, 0, maxLocalX) * 4;
+                        // dx = 0: 边界像素 0
+                        hRow[0] = srcRow[0];
+                        hRow[1] = srcRow[1];
+                        hRow[2] = srcRow[2];
 
-                        // dx==0 时 sx=-0.25 落在边界外，使用边界像素；其余内部点对应 t=0.75 (dx=1,3..) 或 t=0.25 (dx=2,4..)
-                        int w0, w1, w2, w3;
-                        if (dx == 0 || dx == dstWidth - 1)
+                        // dx = 1, 2 (k = 0 -> [0, 0, 1, 2])
+                        WriteHorizPairRgb(srcRow, srcRow, srcRow + 4, srcRow + 8, hRow + 3);
+
+                        // 内部像素 k = 1 .. w-3，每加载 4 源像素直接产出 2 个目标像素，零边界夹紧
+                        int lastInner = w - 3;
+                        for (int k = 1; k <= lastInner; k++)
                         {
-                            w0 = 0; w1 = 1024; w2 = 0; w3 = 0;
-                            if (dx == dstWidth - 1)
+                            byte* p0 = srcRow + ((k - 1) * 4);
+                            WriteHorizPairRgb(p0, p0 + 4, p0 + 8, p0 + 12, hRow + (((k * 2) + 1) * 3));
+                        }
+
+                        // dx = 2w-3, 2w-2 (k = w-2 -> [w-3, w-2, w-1, w-1])
+                        byte* tailBase = srcRow + ((w - 3) * 4);
+                        WriteHorizPairRgb(tailBase, tailBase + 4, tailBase + 8, tailBase + 8, hRow + (((w * 2) - 3) * 3));
+
+                        // dx = dstWidth - 1: 边界像素 w-1
+                        byte* lastSrc = srcRow + (maxLocalX * 4);
+                        short* lastDst = hRow + ((dstWidth - 1) * 3);
+                        lastDst[0] = lastSrc[0];
+                        lastDst[1] = lastSrc[1];
+                        lastDst[2] = lastSrc[2];
+                    }
+                    else
+                    {
+                        for (int dx = 0; dx < dstWidth; dx++)
+                        {
+                            int ix = (dx - 1) >> 1;
+                            int xm1 = Math.Clamp(ix - 1, 0, maxLocalX) * 4;
+                            int x0 = Math.Clamp(ix, 0, maxLocalX) * 4;
+                            int x1 = Math.Clamp(ix + 1, 0, maxLocalX) * 4;
+                            int x2 = Math.Clamp(ix + 2, 0, maxLocalX) * 4;
+
+                            int w0, w1, w2, w3;
+                            if (dx == 0)
                             {
-                                x0 = maxLocalX * 4;
+                                w0 = 0; w1 = 1024; w2 = 0; w3 = 0; x0 = 0;
+                            }
+                            else if (dx == dstWidth - 1)
+                            {
+                                w0 = 0; w1 = 1024; w2 = 0; w3 = 0; x0 = maxLocalX * 4;
+                            }
+                            else if ((dx & 1) == 1)
+                            {
+                                w0 = -72; w1 = 888; w2 = 248; w3 = -40;
                             }
                             else
                             {
-                                x0 = 0;
+                                w0 = -40; w1 = 248; w2 = 888; w3 = -72;
                             }
-                        }
-                        else if (xEvenFlag[dx] == 0)
-                        {
-                            // sx = ix + 0.25
-                            w0 = -72; w1 = 888; w2 = 248; w3 = -40;
-                        }
-                        else
-                        {
-                            // sx = ix + 0.75
-                            w0 = -40; w1 = 248; w2 = 888; w3 = -72;
-                        }
 
-                        byte* p0 = srcRow + xm1;
-                        byte* p1 = srcRow + x0;
-                        byte* p2 = srcRow + x1;
-                        byte* p3 = srcRow + x2;
-                        short* outPx = hRow + (dx * 4);
-
-                        for (int c = 0; c < 4; c++)
-                        {
-                            int val = (p0[c] * w0) + (p1[c] * w1) + (p2[c] * w2) + (p3[c] * w3);
-                            outPx[c] = (short)((val + 512) >> 10);
+                            byte* p0 = srcRow + xm1;
+                            byte* p1 = srcRow + x0;
+                            byte* p2 = srcRow + x1;
+                            byte* p3 = srcRow + x2;
+                            short* outPx = hRow + (dx * channels);
+                            for (int c = 0; c < channels; c++)
+                            {
+                                int val = (p0[c] * w0) + (p1[c] * w1) + (p2[c] * w2) + (p3[c] * w3);
+                                outPx[c] = (short)((val + 512) >> 10);
+                            }
                         }
                     }
                 }
 
+                // 2. 垂直 2x Catmull-Rom 滤波并直接写入 SoftwareBitmap 目标位置
                 for (int dy = 0; dy < dstHeight; dy++)
                 {
-                    double sy = ((dy + 0.5) * 0.5) - 0.5;
-                    int iy = (int)Math.Floor(sy);
+                    int iy = (dy - 1) >> 1;
                     int ym1 = Math.Clamp(iy - 1, 0, maxLocalY);
                     int y0 = Math.Clamp(iy, 0, maxLocalY);
                     int y1 = Math.Clamp(iy + 1, 0, maxLocalY);
@@ -213,24 +389,74 @@ internal static unsafe class ImageBufferHelper
                     short* r1 = hBuf + ((long)y0 * bufStride);
                     short* r2 = hBuf + ((long)y1 * bufStride);
                     short* r3 = hBuf + ((long)y2 * bufStride);
-                    byte* dstRow = dstBase + plane.StartIndex + ((long)dy * plane.Stride);
+                    byte* dstRow = dstBase + dstStartIndex + ((long)(dstOffsetY + dy) * dstStride) + ((long)dstOffsetX * 4);
 
-                    for (int i = 0; i < bufStride; i++)
+                    if (ignoreAlpha)
                     {
-                        int v = ((r0[i] * w0) + (r1[i] * w1) + (r2[i] * w2) + (r3[i] * w3) + 512) >> 10;
-                        dstRow[i] = (byte)Math.Clamp(v, 0, 255);
+                        if (dy == 0 || dy == dstHeight - 1)
+                        {
+                            for (int dx = 0; dx < dstWidth; dx++)
+                            {
+                                int sIdx = dx * 3;
+                                int dIdx = dx * 4;
+                                dstRow[dIdx] = ClampByte(r1[sIdx]);
+                                dstRow[dIdx + 1] = ClampByte(r1[sIdx + 1]);
+                                dstRow[dIdx + 2] = ClampByte(r1[sIdx + 2]);
+                                dstRow[dIdx + 3] = 255;
+                            }
+                        }
+                        else
+                        {
+                            for (int dx = 0; dx < dstWidth; dx++)
+                            {
+                                int sIdx = dx * 3;
+                                int dIdx = dx * 4;
+                                int b = ((r0[sIdx] * w0) + (r1[sIdx] * w1) + (r2[sIdx] * w2) + (r3[sIdx] * w3) + 512) >> 10;
+                                int g = ((r0[sIdx + 1] * w0) + (r1[sIdx + 1] * w1) + (r2[sIdx + 1] * w2) + (r3[sIdx + 1] * w3) + 512) >> 10;
+                                int r = ((r0[sIdx + 2] * w0) + (r1[sIdx + 2] * w1) + (r2[sIdx + 2] * w2) + (r3[sIdx + 2] * w3) + 512) >> 10;
+                                dstRow[dIdx] = ClampByte(b);
+                                dstRow[dIdx + 1] = ClampByte(g);
+                                dstRow[dIdx + 2] = ClampByte(r);
+                                dstRow[dIdx + 3] = 255;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < bufStride; i++)
+                        {
+                            int v = ((r0[i] * w0) + (r1[i] * w1) + (r2[i] * w2) + (r3[i] * w3) + 512) >> 10;
+                            dstRow[i] = ClampByte(v);
+                        }
                     }
                 }
             }
-
-            return bitmap;
         }
-        catch
+        finally
         {
-            bitmap.Dispose();
-            throw;
+            ArrayPool<short>.Shared.Return(horizBuffer);
         }
     }
+
+    private static void WriteHorizPairRgb(byte* p0, byte* p1, byte* p2, byte* p3, short* dstPair)
+    {
+        int b0 = p0[0], b1 = p1[0], b2 = p2[0], b3 = p3[0];
+        int g0 = p0[1], g1 = p1[1], g2 = p2[1], g3 = p3[1];
+        int r0 = p0[2], r1 = p1[2], r2 = p2[2], r3 = p3[2];
+
+        // 奇数目标像素 (t = 0.25): [-72, 888, 248, -40]
+        dstPair[0] = (short)(((-72 * b0) + (888 * b1) + (248 * b2) - (40 * b3) + 512) >> 10);
+        dstPair[1] = (short)(((-72 * g0) + (888 * g1) + (248 * g2) - (40 * g3) + 512) >> 10);
+        dstPair[2] = (short)(((-72 * r0) + (888 * r1) + (248 * r2) - (40 * r3) + 512) >> 10);
+
+        // 偶数目标像素 (t = 0.75): [-40, 248, 888, -72]
+        dstPair[3] = (short)(((-40 * b0) + (248 * b1) + (888 * b2) - (72 * b3) + 512) >> 10);
+        dstPair[4] = (short)(((-40 * g0) + (248 * g1) + (888 * g2) - (72 * g3) + 512) >> 10);
+        dstPair[5] = (short)(((-40 * r0) + (248 * r1) + (888 * r2) - (72 * r3) + 512) >> 10);
+    }
+
+    private static byte ClampByte(int value) =>
+        (uint)value <= 255u ? (byte)value : (value < 0 ? (byte)0 : (byte)255);
 
     /// <summary>
     /// 扫描图像水平高对比度边缘带，定位在 1x OCR 中被遗漏的小字号高密度文本区域（不依赖纯白背景假设）。
