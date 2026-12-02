@@ -195,8 +195,8 @@ internal sealed unsafe class SubtreeEventCache
         }
 
         if (!entry.HasBaselineSnapshot ||
-            entry.RequestedMaxNodes != requestedMaxNodes ||
-            entry.RequestedMaxDepth != requestedMaxDepth ||
+            (entry.RequestedMaxNodes != requestedMaxNodes && requestedMaxNodes < entry.Nodes.Count) ||
+            requestedMaxDepth > entry.RequestedMaxDepth ||
             entry.ValueNodeIndices.Length > MaxFastRefreshValueNodes)
         {
             return false;
@@ -247,9 +247,42 @@ internal sealed unsafe class SubtreeEventCache
     }
 
     /// <summary>
-    /// 仅在 UiaThread 上调用：全树实时遍历完成后挂载监听或提交已具遍历前版本号的线性化快照。
+    /// 仅在 UiaThread 上调用：当窗口事件缓存处于完全干净态（零结构事件、未过期、非截断）且目标 RuntimeId 唯一时，
+    /// 返回已持有的活 <see cref="IUIAutomationElement"/> 借用引用，供重绑定热路径跳过整棵子树扫描。
+    /// 调用方严禁释放返回值（由 <see cref="SubtreeEventCache"/> 统一管理生命周期）。
     /// </summary>
-    internal void StoreOrUpdateAfterFullWalk(
+    internal IUIAutomationElement? TryGetCleanLiveElement(WindowIdentity target, int[] runtimeId)
+    {
+        if (runtimeId is null || runtimeId.Length == 0)
+        {
+            return null;
+        }
+
+        var key = (target.Hwnd, target.Generation);
+        if (!_entries.TryGetValue(key, out WindowCacheEntry? entry))
+        {
+            return null;
+        }
+
+        if (!entry.HasBaselineSnapshot ||
+            Volatile.Read(ref entry.Flags.WindowClosed) != 0 ||
+            Volatile.Read(ref entry.Flags.HandlerFaulted) != 0 ||
+            Stopwatch.GetElapsedTime(entry.CachedAtTicks).TotalMilliseconds > HardTtlMs ||
+            Interlocked.Read(ref entry.Flags.StructureEventVersion) != entry.CapturedStructureVersion)
+        {
+            return null;
+        }
+
+        return entry.UniqueElementByRuntimeId.TryGetValue(new RuntimeIdKey(runtimeId), out IUIAutomationElement? element)
+            ? element
+            : null;
+    }
+
+    /// <summary>
+    /// 仅在 UiaThread 上调用：全树实时遍历完成后挂载监听或提交已具遍历前版本号的线性化快照。
+    /// 返回 <c>true</c> 表示已接管 <paramref name="liveElements"/> 内 COM 引用所有权（调用方不得重复释放）。
+    /// </summary>
+    internal bool StoreOrUpdateAfterFullWalk(
         IUIAutomation2 uia,
         WindowIdentity target,
         long rootHwnd,
@@ -259,7 +292,8 @@ internal sealed unsafe class SubtreeEventCache
         int[] valueNodeIndices,
         int totalVisited,
         long? preWalkStructureVersion,
-        bool updateLastAccess = true)
+        bool updateLastAccess = true,
+        IUIAutomationElement?[]? liveElements = null)
     {
         EvictIdleWindowsOnUiaThread(uia);
 
@@ -270,13 +304,13 @@ internal sealed unsafe class SubtreeEventCache
             valueNodeIndices.Length > MaxFastRefreshValueNodes)
         {
             EvictWindowOnUiaThread(uia, key);
-            return;
+            return false;
         }
 
         if (!WindowIdentityResolver.IsWindowValid(target.Hwnd))
         {
             EvictWindowOnUiaThread(uia, key);
-            return;
+            return false;
         }
 
         ScreenRect windowBounds = WindowIdentityResolver.GetExtendedFrameBounds(target.Hwnd);
@@ -295,6 +329,7 @@ internal sealed unsafe class SubtreeEventCache
             {
                 if (preWalkStructureVersion.HasValue)
                 {
+                    ReleaseEntryLiveElements(existing);
                     existing.Nodes = new List<(ObservedElement Observed, SnapshotNodeRecord Record)>(captured);
                     existing.ValueNodeIndices = valueNodeIndices;
                     existing.WindowBounds = windowBounds;
@@ -309,9 +344,20 @@ internal sealed unsafe class SubtreeEventCache
                     {
                         existing.LastAccessTicks = nowTicks;
                     }
+
+                    bool tookOwnership = false;
+                    if (liveElements is not null && liveElements.Length == captured.Count)
+                    {
+                        existing.LiveElements = liveElements;
+                        existing.UniqueElementByRuntimeId = BuildUniqueElementMap(captured, liveElements);
+                        tookOwnership = true;
+                    }
+
+                    return tookOwnership;
                 }
                 else
                 {
+                    ReleaseEntryLiveElements(existing);
                     existing.RequestedMaxNodes = requestedMaxNodes;
                     existing.RequestedMaxDepth = requestedMaxDepth;
                     existing.HasBaselineSnapshot = false;
@@ -321,7 +367,7 @@ internal sealed unsafe class SubtreeEventCache
                     }
                 }
 
-                return;
+                return false;
             }
 
             EvictWindowOnUiaThread(uia, key);
@@ -330,7 +376,7 @@ internal sealed unsafe class SubtreeEventCache
         // 后台刷新绝不能在条目缺失或已超过空闲驱逐阈值后新建或复活缓存窗口
         if (!updateLastAccess)
         {
-            return;
+            return false;
         }
 
         static long preWalkStructVerValue(long v) => v;
@@ -357,7 +403,7 @@ internal sealed unsafe class SubtreeEventCache
 
         if (liveRoot is null)
         {
-            return;
+            return false;
         }
 
         var flags = new WindowDirtyFlags();
@@ -400,18 +446,19 @@ internal sealed unsafe class SubtreeEventCache
         catch
         {
             UnhookAndReleaseEntry(uia, created);
-            return;
+            return false;
         }
 
         if (Volatile.Read(ref flags.WindowClosed) != 0 ||
             Volatile.Read(ref flags.HandlerFaulted) != 0)
         {
             UnhookAndReleaseEntry(uia, created);
-            return;
+            return false;
         }
 
         // 冷启动/重装仅先完成事件监听挂载（HasBaselineSnapshot=false）；下次 full walk 再凭遍历前版本线性化入库，杜绝订阅盲窗。
         _entries[key] = created;
+        return false;
     }
 
     internal void InvalidateWindow(WindowIdentity target)
@@ -483,15 +530,38 @@ internal sealed unsafe class SubtreeEventCache
         IUIAutomationElement? liveEl = null;
         try
         {
-            ridCond = uia.CreatePropertyCondition(UIA_PROPERTY_ID.UIA_RuntimeIdPropertyId, rec.RuntimeId);
-            liveEl = entry.LiveRoot.FindFirstBuildCache(TreeScope.TreeScope_Children, ridCond, elementOnlyCache);
+            // 快路径：直接对缓存中已持有的活节点引用执行单节点 BuildUpdatedCache，彻底消除 N+1 跨进程子树扫描。
+            if ((uint)nodeIndex < (uint)entry.LiveElements.Length &&
+                entry.LiveElements[nodeIndex] is { } cachedLiveEl)
+            {
+                try
+                {
+                    liveEl = cachedLiveEl.BuildUpdatedCache(elementOnlyCache);
+                }
+                catch (COMException)
+                {
+                    liveEl = null;
+                }
+            }
+
             if (liveEl is null)
             {
-                liveEl = entry.LiveRoot.FindFirstBuildCache(TreeScope.TreeScope_Subtree, ridCond, elementOnlyCache);
+                ridCond = uia.CreatePropertyCondition(UIA_PROPERTY_ID.UIA_RuntimeIdPropertyId, rec.RuntimeId);
+                liveEl = entry.LiveRoot.FindFirstBuildCache(TreeScope.TreeScope_Children, ridCond, elementOnlyCache);
+                if (liveEl is null)
+                {
+                    liveEl = entry.LiveRoot.FindFirstBuildCache(TreeScope.TreeScope_Subtree, ridCond, elementOnlyCache);
+                }
             }
 
             // 密码与三项指纹前置校验：必须在任何 ExtractCachedNode / 读取 Value 前完成。
             if (liveEl is null || liveEl.CachedIsPassword || liveEl.CurrentIsPassword)
+            {
+                return false;
+            }
+
+            if (!UiaInteropHelpers.TryReadCachedRuntimeId(liveEl, out int[] liveRid) ||
+                !liveRid.AsSpan().SequenceEqual(rec.RuntimeId))
             {
                 return false;
             }
@@ -613,7 +683,56 @@ internal sealed unsafe class SubtreeEventCache
             entry.StructHooked = false;
         }
 
+        ReleaseEntryLiveElements(entry);
         UiaInteropHelpers.ReleaseComReference(entry.LiveRoot);
+    }
+
+    private static void ReleaseEntryLiveElements(WindowCacheEntry entry)
+    {
+        entry.UniqueElementByRuntimeId.Clear();
+        IUIAutomationElement?[] elements = entry.LiveElements;
+        entry.LiveElements = [];
+        for (int i = elements.Length - 1; i >= 0; i--)
+        {
+            if (elements[i] is { } el)
+            {
+                UiaInteropHelpers.ReleaseComReference(el);
+                elements[i] = null;
+            }
+        }
+    }
+
+    private static Dictionary<RuntimeIdKey, IUIAutomationElement> BuildUniqueElementMap(
+        List<(ObservedElement Observed, SnapshotNodeRecord Record)> captured,
+        IUIAutomationElement?[] liveElements)
+    {
+        var map = new Dictionary<RuntimeIdKey, IUIAutomationElement>(captured.Count);
+        HashSet<RuntimeIdKey>? duplicates = null;
+
+        for (int i = 0; i < captured.Count; i++)
+        {
+            IUIAutomationElement? el = liveElements[i];
+            int[] rid = captured[i].Record.RuntimeId;
+            if (el is null || rid.Length == 0)
+            {
+                continue;
+            }
+
+            var key = new RuntimeIdKey(rid);
+            if (duplicates is not null && duplicates.Contains(key))
+            {
+                continue;
+            }
+
+            if (!map.TryAdd(key, el))
+            {
+                map.Remove(key);
+                duplicates ??= new HashSet<RuntimeIdKey>();
+                duplicates.Add(key);
+            }
+        }
+
+        return map;
     }
 
     /// <summary>
@@ -694,6 +813,8 @@ internal sealed unsafe class SubtreeEventCache
         public bool CloseHooked { get; set; }
         public bool HasBaselineSnapshot { get; set; }
         public List<(ObservedElement Observed, SnapshotNodeRecord Record)> Nodes { get; set; } = [];
+        public IUIAutomationElement?[] LiveElements { get; set; } = [];
+        public Dictionary<RuntimeIdKey, IUIAutomationElement> UniqueElementByRuntimeId { get; set; } = new();
         public int[] ValueNodeIndices { get; set; } = [];
         public ScreenRect WindowBounds { get; set; }
         public WindowVisualState VisualState { get; set; }

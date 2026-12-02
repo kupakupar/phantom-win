@@ -211,7 +211,27 @@ public sealed class ReadbackConfirmer
         }
     }
 
-    private static bool IsTerminalReadbackError(ErrorCode error) =>
+    internal static ReadbackOutcome VerifyLiveElementOnSta(
+        IUIAutomation2 uia,
+        IUIAutomationElement refreshedElement,
+        IUIAutomationElement? root,
+        ActionKind action,
+        PatternExecutionOutcome execution,
+        string? textValue,
+        bool? desiredToggle,
+        string? expectCondition) =>
+        VerifyOnceOnSta(
+            uia,
+            refreshedElement,
+            ErrorCode.None,
+            root,
+            action,
+            execution,
+            textValue,
+            desiredToggle,
+            expectCondition);
+
+    internal static bool IsTerminalReadbackError(ErrorCode error) =>
         error is not ErrorCode.None
             and not ErrorCode.ERR_POSTCONDITION_FAILED
             and not ErrorCode.ERR_STALE_TARGET;

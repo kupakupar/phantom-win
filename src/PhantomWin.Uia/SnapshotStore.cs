@@ -23,7 +23,9 @@ public sealed record SnapshotNodeRecord(
     IReadOnlyList<ActionKind> SupportedActions,
     string? SafeValuePreview,
     string? ClassName,
-    string? FrameworkId);
+    string? FrameworkId,
+    long NativeWindowHandle = 0,
+    bool HasDuplicateRuntimeIdInSnapshot = false);
 
 public sealed class StoredSnapshot
 {
@@ -142,14 +144,38 @@ public sealed class SnapshotStore
             var elements = new List<ObservedElement>(capturedNodes.Count);
             var nodesByIndex = new Dictionary<int, SnapshotNodeRecord>(capturedNodes.Count);
 
+            Dictionary<RuntimeIdKey, int>? ridCounts = null;
+            if (capturedNodes.Count > 1)
+            {
+                ridCounts = new Dictionary<RuntimeIdKey, int>(capturedNodes.Count);
+                for (int i = 0; i < capturedNodes.Count; i++)
+                {
+                    int[] rid = capturedNodes[i].Record.RuntimeId;
+                    if (rid.Length > 0)
+                    {
+                        var rKey = new RuntimeIdKey(rid);
+                        ridCounts.TryGetValue(rKey, out int cnt);
+                        ridCounts[rKey] = cnt + 1;
+                    }
+                }
+            }
+
             for (int i = 0; i < capturedNodes.Count; i++)
             {
                 int index = i + 1;
                 var elementRef = new ElementRef(seq, index);
                 (ObservedElement obs, SnapshotNodeRecord rec) = capturedNodes[i];
+                bool hasDupRid = ridCounts is not null &&
+                                 rec.RuntimeId.Length > 0 &&
+                                 ridCounts.TryGetValue(new RuntimeIdKey(rec.RuntimeId), out int c) &&
+                                 c > 1;
 
                 ObservedElement boundObs = obs with { Ref = elementRef };
-                SnapshotNodeRecord boundRec = rec with { Ref = elementRef };
+                SnapshotNodeRecord boundRec = rec with
+                {
+                    Ref = elementRef,
+                    HasDuplicateRuntimeIdInSnapshot = hasDupRid
+                };
 
                 elements.Add(boundObs);
                 nodesByIndex[index] = boundRec;
@@ -467,5 +493,36 @@ public sealed class SnapshotStore
         public StoredSnapshot Snapshot { get; }
         public LinkedListNode<GlobalSnapshotEntry> GlobalNode { get; }
         public LinkedListNode<WindowSnapshotEntry>? WindowNode { get; set; }
+    }
+}
+
+/// <summary>
+/// 基于值语义的 UIA RuntimeId 哈希键，避免热路径反复 <c>string.Join</c> 分配字符串。
+/// </summary>
+internal readonly struct RuntimeIdKey(int[] runtimeId) : IEquatable<RuntimeIdKey>
+{
+    private readonly int[] _runtimeId = runtimeId ?? [];
+    private readonly int _hash = ComputeHash(runtimeId);
+
+    public bool Equals(RuntimeIdKey other) => _runtimeId.AsSpan().SequenceEqual(other._runtimeId);
+
+    public override bool Equals(object? obj) => obj is RuntimeIdKey other && Equals(other);
+
+    public override int GetHashCode() => _hash;
+
+    private static int ComputeHash(int[]? rid)
+    {
+        if (rid is null || rid.Length == 0)
+        {
+            return 0;
+        }
+
+        var hc = new HashCode();
+        for (int i = 0; i < rid.Length; i++)
+        {
+            hc.Add(rid[i]);
+        }
+
+        return hc.ToHashCode();
     }
 }

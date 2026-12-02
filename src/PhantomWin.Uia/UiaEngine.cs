@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using PhantomWin.Contracts.Elements;
 using PhantomWin.Contracts.Errors;
 using PhantomWin.Contracts.Geometry;
@@ -283,7 +284,8 @@ public sealed partial class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposa
                     target,
                     elementRef,
                     requireEnabled: true,
-                    sharedResources: res);
+                    sharedResources: res,
+                    tryGetCleanLiveElement: _treeReader.TryGetCleanLiveElement);
                 try
                 {
                     if (!verified.IsSuccess || verified.Element is null)
@@ -317,11 +319,56 @@ public sealed partial class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposa
                         _treeReader.InvalidateWindowCache(target);
                     }
 
+                    // 同跳即时回读优化：动作成功派发后，在当前 MTA 线程直接刷新已绑定的活控件做一次零扫描回读确认；
+                    // 仅当目标异步延迟尚未收敛、漂移或被卸载时，才进入阶段 2 的微轮询重绑定兜底。
+                    ReadbackOutcome? immediateReadback = null;
+                    if (exec.Success && !_verifier.HasTestOverrides && verified.NodeRecord is { } nodeRec)
+                    {
+                        IUIAutomationElement? refreshed = null;
+                        try
+                        {
+                            refreshed = verified.Element.BuildUpdatedCache(res.VerifyElementCache);
+                            if (refreshed is not null)
+                            {
+                                if (FingerprintVerifier.TryVerifyRefreshedElementForReadback(
+                                        nodeRec,
+                                        refreshed,
+                                        allowEmptySnapshotNameGrowth: true,
+                                        out ErrorCode rbErr,
+                                        out string rbReason))
+                                {
+                                    immediateReadback = ReadbackConfirmer.VerifyLiveElementOnSta(
+                                        uia,
+                                        refreshed,
+                                        verified.RootElement,
+                                        action,
+                                        exec,
+                                        textValue,
+                                        desiredToggle,
+                                        expectCondition);
+                                }
+                                else if (ReadbackConfirmer.IsTerminalReadbackError(rbErr))
+                                {
+                                    immediateReadback = new ReadbackOutcome(false, rbErr, rbReason);
+                                }
+                            }
+                        }
+                        catch (COMException)
+                        {
+                            immediateReadback = null;
+                        }
+                        finally
+                        {
+                            UiaInteropHelpers.ReleaseComReference(refreshed);
+                        }
+                    }
+
                     return new ActionDispatchStageResult(
                         Verified: true,
                         Execution: exec,
                         Candidates: null,
-                        TargetRuntimeId: verified.NodeRecord?.RuntimeId);
+                        TargetRuntimeId: verified.NodeRecord?.RuntimeId,
+                        ImmediateReadback: immediateReadback);
                 }
                 finally
                 {
@@ -369,37 +416,45 @@ public sealed partial class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposa
                 postcondition: stage1.Execution.Detail);
         }
 
-        // 2. 经由同一原子调度器执行只读微轮询回读校验（完整 RuntimeId 歧义检测 + 不误放行歧义 Invoke）
+        // 2. 优先采用阶段 1 同跳即时回读确认结果；仅未立即收敛时再进入阶段 2 微轮询重绑定校验
         ReadbackOutcome readback;
-        try
+        if (stage1.ImmediateReadback is { } imm &&
+            (imm.Confirmed || ReadbackConfirmer.IsTerminalReadbackError(imm.Error)))
         {
-            readback = await _readbackConfirmer.ConfirmAsync(
-                this,
-                target,
-                (uia, res) =>
-                {
-                    VerifiedTargetResult rebind = _verifier.VerifyAndBind(
-                        uia,
-                        target,
-                        elementRef,
-                        requireEnabled: false,
-                        sharedResources: res,
-                        allowEmptySnapshotNameGrowth: true);
-                    UiaInteropHelpers.ReleaseComReference(rebind.RootElement);
-                    return (rebind.Element, rebind.IsSuccess ? ErrorCode.None : rebind.Error);
-                },
-                uia => UiaInteropHelpers.TryGetAliveRootElement(uia, target),
-                action,
-                stage1.Execution,
-                textValue,
-                desiredToggle,
-                expectCondition,
-                ct).ConfigureAwait(false);
+            readback = imm;
         }
-        catch
+        else
         {
-            _treeReader.InvalidateWindowCache(target);
-            throw;
+            try
+            {
+                readback = await _readbackConfirmer.ConfirmAsync(
+                    this,
+                    target,
+                    (uia, res) =>
+                    {
+                        VerifiedTargetResult rebind = _verifier.VerifyAndBind(
+                            uia,
+                            target,
+                            elementRef,
+                            requireEnabled: false,
+                            sharedResources: res,
+                            allowEmptySnapshotNameGrowth: true);
+                        UiaInteropHelpers.ReleaseComReference(rebind.RootElement);
+                        return (rebind.Element, rebind.IsSuccess ? ErrorCode.None : rebind.Error);
+                    },
+                    uia => UiaInteropHelpers.TryGetAliveRootElement(uia, target),
+                    action,
+                    stage1.Execution,
+                    textValue,
+                    desiredToggle,
+                    expectCondition,
+                    ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                _treeReader.InvalidateWindowCache(target);
+                throw;
+            }
         }
 
         if (!readback.Confirmed)
@@ -499,7 +554,8 @@ public sealed partial class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposa
                 target,
                 elementRef,
                 requireEnabled: requireEnabled,
-                sharedResources: res);
+                sharedResources: res,
+                tryGetCleanLiveElement: _treeReader.TryGetCleanLiveElement);
             try
             {
                 if (!verified.IsSuccess || verified.Element is null)
@@ -516,14 +572,21 @@ public sealed partial class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposa
                         Candidates: verified.Candidates);
                 }
 
-                long nativeHwnd = 0;
-                try
+                long nativeHwnd = verified.NodeRecord?.NativeWindowHandle is > 0 and long cachedNative &&
+                                  cachedNative != target.Hwnd &&
+                                  WindowIdentityResolver.IsWindowValid(cachedNative)
+                    ? cachedNative
+                    : 0;
+                if (nativeHwnd == 0)
                 {
-                    nativeHwnd = verified.Element.CurrentNativeWindowHandle;
-                }
-                catch
-                {
-                    nativeHwnd = 0;
+                    try
+                    {
+                        nativeHwnd = verified.Element.CurrentNativeWindowHandle;
+                    }
+                    catch
+                    {
+                        nativeHwnd = 0;
+                    }
                 }
 
                 ScreenRect bounds = verified.NodeRecord?.Fingerprint.Bounds ?? default;
@@ -618,5 +681,6 @@ public sealed partial class UiaEngine : IUiaEngine, IUiaTargetExecutor, IDisposa
         bool Verified,
         PatternExecutionOutcome Execution,
         IReadOnlyList<ObservedElement>? Candidates,
-        int[]? TargetRuntimeId = null);
+        int[]? TargetRuntimeId = null,
+        ReadbackOutcome? ImmediateReadback = null);
 }

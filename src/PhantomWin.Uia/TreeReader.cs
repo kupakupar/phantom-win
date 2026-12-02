@@ -74,6 +74,9 @@ public sealed class TreeReader
     internal void InvalidateWindowCache(WindowIdentity target) =>
         _eventCache.InvalidateWindow(target);
 
+    internal IUIAutomationElement? TryGetCleanLiveElement(WindowIdentity target, int[] runtimeId) =>
+        _eventCache.TryGetCleanLiveElement(target, runtimeId);
+
     internal void ClearEventCacheOnUiaThread(IUIAutomation2 uia) =>
         _eventCache.ClearAllOnUiaThread(uia);
 
@@ -187,38 +190,69 @@ public sealed class TreeReader
             IUIAutomationTreeWalker walker = sharedResources?.ControlViewWalker ?? (localWalker = uia.ControlViewWalker);
 
             long resolvedRootHwnd = scopeElement.HasValue ? 0 : UiaInteropHelpers.ResolveEffectiveHwnd(target);
-            bool canUseEventCache =
+            bool canReadEventCache =
                 !bypassEventCache &&
-                (persistSnapshot || updateEventCacheWhenUnpersisted) &&
                 !scopeElement.HasValue &&
-                !hasQuery &&
                 resolvedRootHwnd != 0 &&
                 !_incrementalOnlyWindows.ContainsKey(windowTrackKey);
+            bool canWriteEventCache =
+                canReadEventCache &&
+                (persistSnapshot || updateEventCacheWhenUnpersisted);
 
             try
             {
-                if (canUseEventCache &&
-                    persistSnapshot &&
+                if (canReadEventCache &&
                     _eventCache.TryReuseOrRefresh(
                         uia,
                         target,
                         resolvedRootHwnd,
-                        effectiveMaxNodes,
+                        hasQuery ? int.MaxValue : effectiveMaxNodes,
                         effectiveMaxDepth,
                         elementOnlyCache,
                         out List<(ObservedElement Observed, SnapshotNodeRecord Record)>? cachedNodes,
                         out int cachedTotalVisited) &&
                     cachedNodes is not null)
                 {
+                    if (!hasQuery)
+                    {
+                        return CreateReadOutcome(
+                            target,
+                            windowRef,
+                            workerEpoch,
+                            sinceSnapshotId,
+                            persistSnapshot,
+                            cachedNodes,
+                            cachedTotalVisited,
+                            truncated: false);
+                    }
+
+                    var filteredNodes = new List<(ObservedElement Observed, SnapshotNodeRecord Record)>(Math.Min(effectiveMaxNodes, cachedNodes.Count));
+                    bool queryTruncated = false;
+                    for (int i = 0; i < cachedNodes.Count; i++)
+                    {
+                        if (MatchesQuery(cachedNodes[i].Observed, trimmedQuery!))
+                        {
+                            if (filteredNodes.Count < effectiveMaxNodes)
+                            {
+                                filteredNodes.Add(cachedNodes[i]);
+                            }
+                            else
+                            {
+                                queryTruncated = true;
+                                break;
+                            }
+                        }
+                    }
+
                     return CreateReadOutcome(
                         target,
                         windowRef,
                         workerEpoch,
                         sinceSnapshotId,
-                        persistSnapshot: true,
-                        cachedNodes,
+                        persistSnapshot,
+                        filteredNodes,
                         cachedTotalVisited,
-                        truncated: false);
+                        truncated: queryTruncated);
                 }
 
                 Interlocked.Increment(ref _fullWalkCount);
@@ -244,7 +278,7 @@ public sealed class TreeReader
 
                 long preWalkStructVer = 0;
                 bool hasPreWalkVersion =
-                    canUseEventCache &&
+                    canReadEventCache &&
                     useSubtreePrefetch &&
                     _eventCache.TryCapturePreWalkStructureVersion(
                         windowTrackKey,
@@ -256,6 +290,7 @@ public sealed class TreeReader
                 int initialSiblingIndex;
                 double subtreeFetchMs = 0;
                 long rootHwnd = resolvedRootHwnd;
+                int startComIndex = -1;
 
                 if (scopeElement.HasValue)
                 {
@@ -292,6 +327,7 @@ public sealed class TreeReader
                         startElement = boundScope.BuildUpdatedCache(childrenCache);
                     }
 
+                    startComIndex = tempComObjects.Count;
                     tempComObjects.Add(startElement);
                     initialParentChain = scopeRecord.AncestorChain.Count > 1
                         ? scopeRecord.AncestorChain.Take(scopeRecord.AncestorChain.Count - 1).ToArray()
@@ -332,6 +368,7 @@ public sealed class TreeReader
                         throw new UiaOperationException(err, "无法获取目标窗口 UIA 根元素。", dispatched: false);
                     }
 
+                    startComIndex = tempComObjects.Count;
                     tempComObjects.Add(startElement);
                     initialParentChain = Array.Empty<AncestorStep>();
                     initialSiblingIndex = 0;
@@ -339,10 +376,18 @@ public sealed class TreeReader
 
                 bool allDescendantsPrefetched = useSubtreePrefetch;
                 var queue = new Queue<TraversalQueueItem>();
-                queue.Enqueue(new TraversalQueueItem(startElement, 0, initialParentChain, initialSiblingIndex, HasPrefetchedChildren: true));
+                queue.Enqueue(new TraversalQueueItem(startElement, 0, initialParentChain, initialSiblingIndex, HasPrefetchedChildren: true, ComObjectIndex: startComIndex));
 
                 var captured = new List<(ObservedElement Observed, SnapshotNodeRecord Record)>();
-                var valueNodeIndices = canUseEventCache && allDescendantsPrefetched ? new List<int>(8) : null;
+                bool collectFullCacheDuringQuery = hasQuery && canReadEventCache && allDescendantsPrefetched && hasPreWalkVersion;
+                bool collectRetainedForCache = allDescendantsPrefetched && ((canWriteEventCache && !hasQuery) || collectFullCacheDuringQuery);
+                var unfilteredForCache = collectFullCacheDuringQuery
+                    ? new List<(ObservedElement Observed, SnapshotNodeRecord Record)>(64)
+                    : null;
+                var retainedElements = collectRetainedForCache ? new List<IUIAutomationElement?>(64) : null;
+                var retainedTempIndices = collectRetainedForCache ? new List<int>(64) : null;
+                var valueNodeIndices = collectRetainedForCache ? new List<int>(8) : null;
+                bool unfilteredOverflowed = false;
                 int totalVisited = 0;
                 bool truncated = false;
 
@@ -379,16 +424,40 @@ public sealed class TreeReader
                         break;
                     }
 
+                    if (unfilteredForCache is not null && !unfilteredOverflowed)
+                    {
+                        if (unfilteredForCache.Count < SubtreeEventCache.MaxCachedNodes)
+                        {
+                            if (valueNodeIndices is not null && !extracted.Record.IsPassword && extracted.HasValuePattern)
+                            {
+                                valueNodeIndices.Add(unfilteredForCache.Count);
+                            }
+
+                            unfilteredForCache.Add((extracted.Observed, extracted.Record));
+                            retainedElements?.Add(item.Element);
+                            retainedTempIndices?.Add(item.ComObjectIndex);
+                        }
+                        else
+                        {
+                            unfilteredOverflowed = true;
+                        }
+                    }
+
                     if (!hasQuery || MatchesQuery(extracted.Observed, trimmedQuery!))
                     {
                         if (captured.Count < effectiveMaxNodes)
                         {
-                            if (valueNodeIndices is not null && !extracted.Record.IsPassword && extracted.HasValuePattern)
+                            if (!hasQuery && valueNodeIndices is not null && !extracted.Record.IsPassword && extracted.HasValuePattern)
                             {
                                 valueNodeIndices.Add(captured.Count);
                             }
 
                             captured.Add((extracted.Observed, extracted.Record));
+                            if (!hasQuery && retainedElements is not null && retainedTempIndices is not null)
+                            {
+                                retainedElements.Add(item.Element);
+                                retainedTempIndices.Add(item.ComObjectIndex);
+                            }
                         }
                         else
                         {
@@ -459,7 +528,7 @@ public sealed class TreeReader
                 BeforeEventCacheCommitForTest?.Invoke(target, ct);
                 ct.ThrowIfCancellationRequested();
 
-                if (canUseEventCache)
+                if (canWriteEventCache && !hasQuery)
                 {
                     if (allDescendantsPrefetched &&
                         !truncated &&
@@ -467,7 +536,10 @@ public sealed class TreeReader
                         captured.Count <= SubtreeEventCache.MaxCachedNodes &&
                         !_incrementalOnlyWindows.ContainsKey(windowTrackKey))
                     {
-                        _eventCache.StoreOrUpdateAfterFullWalk(
+                        IUIAutomationElement?[]? transferElements = retainedElements is not null && retainedElements.Count == captured.Count
+                            ? retainedElements.ToArray()
+                            : null;
+                        bool tookOwnership = _eventCache.StoreOrUpdateAfterFullWalk(
                             uia,
                             target,
                             rootHwnd,
@@ -477,7 +549,19 @@ public sealed class TreeReader
                             valueNodeIndices is not null ? valueNodeIndices.ToArray() : [],
                             totalVisited,
                             hasPreWalkVersion ? preWalkStructVer : null,
-                            updateLastAccess: updateEventCacheLastAccess);
+                            updateLastAccess: updateEventCacheLastAccess,
+                            liveElements: transferElements);
+                        if (tookOwnership && retainedTempIndices is not null)
+                        {
+                            for (int i = 0; i < retainedTempIndices.Count; i++)
+                            {
+                                int slot = retainedTempIndices[i];
+                                if ((uint)slot < (uint)tempComObjects.Count)
+                                {
+                                    tempComObjects[slot] = string.Empty;
+                                }
+                            }
+                        }
                     }
                     else if (allowChildrenFallback &&
                              (truncated ||
@@ -485,6 +569,42 @@ public sealed class TreeReader
                               captured.Count > SubtreeEventCache.MaxCachedNodes))
                     {
                         _eventCache.EvictWindowOnUiaThread(uia, windowTrackKey);
+                    }
+                }
+                else if (collectFullCacheDuringQuery &&
+                         unfilteredForCache is not null &&
+                         !truncated &&
+                         !unfilteredOverflowed &&
+                         subtreeFetchMs <= SlowSubtreeThresholdMs &&
+                         unfilteredForCache.Count > 0 &&
+                         unfilteredForCache.Count <= SubtreeEventCache.MaxCachedNodes &&
+                         !_incrementalOnlyWindows.ContainsKey(windowTrackKey))
+                {
+                    IUIAutomationElement?[]? transferElements = retainedElements is not null && retainedElements.Count == unfilteredForCache.Count
+                        ? retainedElements.ToArray()
+                        : null;
+                    bool tookOwnership = _eventCache.StoreOrUpdateAfterFullWalk(
+                        uia,
+                        target,
+                        rootHwnd,
+                        Math.Max(DefaultMaxNodes, unfilteredForCache.Count),
+                        effectiveMaxDepth,
+                        unfilteredForCache,
+                        valueNodeIndices is not null ? valueNodeIndices.ToArray() : [],
+                        totalVisited,
+                        preWalkStructVer,
+                        updateLastAccess: true,
+                        liveElements: transferElements);
+                    if (tookOwnership && retainedTempIndices is not null)
+                    {
+                        for (int i = 0; i < retainedTempIndices.Count; i++)
+                        {
+                            int slot = retainedTempIndices[i];
+                            if ((uint)slot < (uint)tempComObjects.Count)
+                            {
+                                tempComObjects[slot] = string.Empty;
+                            }
+                        }
                     }
                 }
 
@@ -619,6 +739,7 @@ public sealed class TreeReader
         cache.AddProperty(UIA_PROPERTY_ID.UIA_IsExpandCollapsePatternAvailablePropertyId);
         cache.AddProperty(UIA_PROPERTY_ID.UIA_IsScrollPatternAvailablePropertyId);
         cache.AddProperty(UIA_PROPERTY_ID.UIA_IsScrollItemPatternAvailablePropertyId);
+        cache.AddProperty(UIA_PROPERTY_ID.UIA_NativeWindowHandlePropertyId);
         return cache;
     }
 
@@ -727,6 +848,7 @@ public sealed class TreeReader
             SupportedActions: supportedActions,
             SafeValuePreview: safeValuePreview);
 
+        long nativeHwnd = TryReadCachedNativeWindowHandle(cachedElement);
         var record = new SnapshotNodeRecord(
             Ref: placeholderRef,
             Fingerprint: fingerprint,
@@ -738,9 +860,22 @@ public sealed class TreeReader
             SupportedActions: supportedActions,
             SafeValuePreview: safeValuePreview,
             ClassName: null,
-            FrameworkId: null);
+            FrameworkId: null,
+            NativeWindowHandle: nativeHwnd);
 
         return new CapturedNode(observed, record, HasValuePattern: hasValue);
+    }
+
+    private static unsafe long TryReadCachedNativeWindowHandle(IUIAutomationElement element)
+    {
+        try
+        {
+            return (long)element.CachedNativeWindowHandle.Value;
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     private static string? TryReadNonPasswordValuePreview(IUIAutomationElement element, bool skipPasswordCheck = false)
@@ -853,8 +988,9 @@ public sealed class TreeReader
                             continue;
                         }
 
+                        int childComIndex = tempComObjects.Count;
                         tempComObjects.Add(child);
-                        queue.Enqueue(new TraversalQueueItem(child, childDepth, parentChain, i, HasPrefetchedChildren: allDescendantsPrefetched));
+                        queue.Enqueue(new TraversalQueueItem(child, childDepth, parentChain, i, HasPrefetchedChildren: allDescendantsPrefetched, ComObjectIndex: childComIndex));
                     }
 
                     return;
@@ -884,6 +1020,7 @@ public sealed class TreeReader
         int siblingIndex = 0;
         while (walkedChild is not null)
         {
+            int walkedComIndex = tempComObjects.Count;
             tempComObjects.Add(walkedChild);
             if (queue.Count >= queueHardLimit)
             {
@@ -891,7 +1028,7 @@ public sealed class TreeReader
                 break;
             }
 
-            queue.Enqueue(new TraversalQueueItem(walkedChild, childDepth, parentChain, siblingIndex, HasPrefetchedChildren: false));
+            queue.Enqueue(new TraversalQueueItem(walkedChild, childDepth, parentChain, siblingIndex, HasPrefetchedChildren: false, ComObjectIndex: walkedComIndex));
             siblingIndex++;
 
             try
@@ -960,5 +1097,6 @@ public sealed class TreeReader
         int Depth,
         IReadOnlyList<AncestorStep> ParentChain,
         int SiblingIndex,
-        bool HasPrefetchedChildren);
+        bool HasPrefetchedChildren,
+        int ComObjectIndex = -1);
 }

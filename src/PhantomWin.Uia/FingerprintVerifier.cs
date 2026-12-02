@@ -2,8 +2,11 @@ using System.Runtime.InteropServices;
 using PhantomWin.Contracts.Elements;
 using PhantomWin.Contracts.Errors;
 using PhantomWin.Contracts.Identity;
+using PhantomWin.Core.Identity;
+using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.UI.Accessibility;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace PhantomWin.Uia;
 
@@ -63,6 +66,11 @@ public sealed class FingerprintVerifier
 
     internal Func<int, bool>? SimulateEmptyRuntimeIdForTest { get; set; }
 
+    internal bool HasTestOverrides =>
+        DuplicateRuntimeIdMatchForTest ||
+        BeforeCandidateEnrichForTest is not null ||
+        SimulateEmptyRuntimeIdForTest is not null;
+
     public FingerprintVerifier(SnapshotStore snapshotStore)
     {
         _snapshotStore = snapshotStore ?? throw new ArgumentNullException(nameof(snapshotStore));
@@ -74,7 +82,8 @@ public sealed class FingerprintVerifier
         ElementRef elementRef,
         bool requireEnabled = true,
         UiaCachedResources? sharedResources = null,
-        bool allowEmptySnapshotNameGrowth = false)
+        bool allowEmptySnapshotNameGrowth = false,
+        Func<WindowIdentity, int[], IUIAutomationElement?>? tryGetCleanLiveElement = null)
     {
         ArgumentNullException.ThrowIfNull(uia);
         ArgumentNullException.ThrowIfNull(target);
@@ -121,6 +130,27 @@ public sealed class FingerprintVerifier
                 ? ErrorCode.ERR_STALE_WINDOW
                 : ErrorCode.ERR_STALE_TARGET;
             return VerifiedTargetResult.Fail(err, "目标窗口返回空 UIA 根元素。");
+        }
+
+        // 快路径：无测试覆盖且快照内 RuntimeId 唯一时，优先通过洁净事件缓存活引用或独立原生子控件 HWND 单点核验，
+        // 避免每次动作都执行整棵子树的跨进程 FindAllBuildCache(Descendants)。
+        if (!HasTestOverrides && !record.HasDuplicateRuntimeIdInSnapshot)
+        {
+            VerifiedTargetResult? fastBound = TryFastDirectBind(
+                uia,
+                target,
+                rootHwnd,
+                root,
+                elementRef,
+                record,
+                requireEnabled,
+                allowEmptySnapshotNameGrowth,
+                sharedResources,
+                tryGetCleanLiveElement);
+            if (fastBound is not null)
+            {
+                return fastBound;
+            }
         }
 
         CandidateSearchResult searchResult = FindMatchingCandidates(
@@ -197,6 +227,188 @@ public sealed class FingerprintVerifier
         VerifiedTargetResult result = VerifyAndBind(uia, target, scopeElementRef, requireEnabled: false, sharedResources);
         UiaInteropHelpers.ReleaseComReference(result.RootElement);
         return (result.Element, result.NodeRecord, result.Error);
+    }
+
+    private static unsafe VerifiedTargetResult? TryFastDirectBind(
+        IUIAutomation2 uia,
+        WindowIdentity target,
+        long rootHwnd,
+        IUIAutomationElement root,
+        ElementRef elementRef,
+        SnapshotNodeRecord record,
+        bool requireEnabled,
+        bool allowEmptySnapshotNameGrowth,
+        UiaCachedResources? sharedResources,
+        Func<WindowIdentity, int[], IUIAutomationElement?>? tryGetCleanLiveElement)
+    {
+        bool ownsVerifyCache = sharedResources is null;
+        IUIAutomationCacheRequest verifyCache = sharedResources?.VerifyElementCache ?? TreeReader.CreateVerifyCacheRequest(uia);
+        try
+        {
+            // 路径 A：事件缓存处于完全干净态（零结构事件）且 RuntimeId 唯一 -> 对已持有活节点执行单点 BuildUpdatedCache。
+            if (tryGetCleanLiveElement is not null &&
+                record.RuntimeId.Length > 0 &&
+                tryGetCleanLiveElement(target, record.RuntimeId) is { } cachedLive)
+            {
+                IUIAutomationElement? refreshed = null;
+                try
+                {
+                    refreshed = cachedLive.BuildUpdatedCache(verifyCache);
+                }
+                catch (COMException)
+                {
+                    refreshed = null;
+                }
+
+                if (refreshed is not null)
+                {
+                    VerifiedTargetResult? evaluated = EvaluateFastCandidate(
+                        refreshed,
+                        root,
+                        elementRef,
+                        record,
+                        requireEnabled,
+                        allowEmptySnapshotNameGrowth);
+                    if (evaluated is not null)
+                    {
+                        return evaluated;
+                    }
+
+                    UiaInteropHelpers.ReleaseComReference(refreshed);
+                }
+            }
+
+            // 路径 B：具备独立原生 Win32 子控件 HWND（如 Win32Raw / WinForms 控件）-> 校验归属根窗后直连 ElementFromHandleBuildCache。
+            if (record.NativeWindowHandle != 0 &&
+                record.NativeWindowHandle != rootHwnd &&
+                record.RuntimeId.Length > 0 &&
+                WindowIdentityResolver.IsWindowValid(record.NativeWindowHandle))
+            {
+                var childHwnd = new HWND((nint)record.NativeWindowHandle);
+                long ancestorRoot = (long)PInvoke.GetAncestor(childHwnd, GET_ANCESTOR_FLAGS.GA_ROOT).Value;
+                if (ancestorRoot == rootHwnd || (target.Hwnd != 0 && ancestorRoot == target.Hwnd))
+                {
+                    IUIAutomationElement? nativeEl = null;
+                    try
+                    {
+                        nativeEl = uia.ElementFromHandleBuildCache(childHwnd, verifyCache);
+                    }
+                    catch (COMException)
+                    {
+                        nativeEl = null;
+                    }
+
+                    if (nativeEl is not null)
+                    {
+                        VerifiedTargetResult? evaluated = EvaluateFastCandidate(
+                            nativeEl,
+                            root,
+                            elementRef,
+                            record,
+                            requireEnabled,
+                            allowEmptySnapshotNameGrowth);
+                        if (evaluated is not null)
+                        {
+                            return evaluated;
+                        }
+
+                        UiaInteropHelpers.ReleaseComReference(nativeEl);
+                    }
+                }
+            }
+
+            return null;
+        }
+        finally
+        {
+            if (ownsVerifyCache)
+            {
+                UiaInteropHelpers.ReleaseCom(verifyCache);
+            }
+        }
+    }
+
+    private static VerifiedTargetResult? EvaluateFastCandidate(
+        IUIAutomationElement candidateEl,
+        IUIAutomationElement root,
+        ElementRef elementRef,
+        SnapshotNodeRecord record,
+        bool requireEnabled,
+        bool allowEmptySnapshotNameGrowth)
+    {
+        BoundCandidate? live;
+        try
+        {
+            live = TryReadVerifyCandidate(candidateEl, record.RuntimeId);
+        }
+        catch (COMException)
+        {
+            return null;
+        }
+
+        if (live is null)
+        {
+            return null;
+        }
+
+        if (!IsLiveElementConsistent(record, live, allowEmptySnapshotNameGrowth, out _, out _))
+        {
+            return null;
+        }
+
+        if (live.IsPassword)
+        {
+            UiaInteropHelpers.ReleaseComReference(candidateEl);
+            UiaInteropHelpers.ReleaseComReference(root);
+            return VerifiedTargetResult.Fail(
+                ErrorCode.ERR_SENSITIVE_TARGET,
+                $"实时核验发现元素 {elementRef} 为密码控件，无条件拒绝交互。");
+        }
+
+        if (requireEnabled && !live.IsEnabled)
+        {
+            UiaInteropHelpers.ReleaseComReference(candidateEl);
+            UiaInteropHelpers.ReleaseComReference(root);
+            return VerifiedTargetResult.Fail(
+                ErrorCode.ERR_ELEMENT_DISABLED,
+                $"元素 {elementRef} ({live.ControlType}:{live.Name}) 当前处于禁用状态。");
+        }
+
+        return VerifiedTargetResult.Ok(candidateEl, root, record);
+    }
+
+    internal static bool TryVerifyRefreshedElementForReadback(
+        SnapshotNodeRecord expected,
+        IUIAutomationElement refreshed,
+        bool allowEmptySnapshotNameGrowth,
+        out ErrorCode error,
+        out string reason)
+    {
+        try
+        {
+            string controlType = UiaInteropHelpers.MapControlTypeName(refreshed.CachedControlType);
+            string automationId = UiaInteropHelpers.ReadAndFreeBstr(refreshed.CachedAutomationId);
+            string name = UiaInteropHelpers.ReadAndFreeBstr(refreshed.CachedName);
+            bool isEnabled = refreshed.CachedIsEnabled;
+            bool isPassword = refreshed.CachedIsPassword;
+            int[] runtimeId = UiaInteropHelpers.TryGetCachedRuntimeId(refreshed);
+
+            if (isPassword)
+            {
+                error = ErrorCode.ERR_SENSITIVE_TARGET;
+                reason = "动作后实时核验发现目标元素已变为密码控件，拒绝回读。";
+                return false;
+            }
+
+            var live = new BoundCandidate(refreshed, controlType, automationId, name, runtimeId, isPassword, isEnabled, Observed: null);
+            return IsLiveElementConsistent(expected, live, allowEmptySnapshotNameGrowth, out error, out reason);
+        }
+        catch (COMException ex)
+        {
+            error = UiaInteropHelpers.MapComException(ex, ErrorCode.ERR_STALE_TARGET);
+            reason = $"动作后刷新控件属性失败: {ex.Message}";
+            return false;
+        }
     }
 
     private CandidateSearchResult FindMatchingCandidates(

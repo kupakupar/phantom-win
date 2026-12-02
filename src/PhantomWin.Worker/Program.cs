@@ -113,6 +113,9 @@ public static class Program
                     {
                         try
                         {
+                            // 短暂空闲防抖（35ms）：连续高频动作（permissive / run_flow）会在 1-5ms 内取消本次预刷，
+                            // 彻底避免后台全树刷新抢占主 UIA 线程阻塞下一条前景指令；严格模式 100ms 守卫尾窗内仍会正常预热。
+                            await Task.Delay(35, refreshToken).ConfigureAwait(false);
                             if (Volatile.Read(ref requestGeneration) == capturedGen &&
                                 !refreshToken.IsCancellationRequested)
                             {

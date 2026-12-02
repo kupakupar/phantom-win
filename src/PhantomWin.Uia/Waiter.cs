@@ -271,6 +271,7 @@ public sealed class Waiter
             maxDepth: TreeReader.DefaultMaxDepth,
             persistSnapshot: false,
             sharedResources: sharedResources,
+            updateEventCacheWhenUnpersisted: !hasElementFilter,
             ct: ct,
             bypassEventCache: bypassEventCache);
 
@@ -288,10 +289,11 @@ public sealed class Waiter
                 (!string.IsNullOrEmpty(el.SafeValuePreview) &&
                  el.SafeValuePreview.Contains(needle, StringComparison.OrdinalIgnoreCase)))
             {
+                string? persistedId = TryPersistOutcomeDirectly(target, outcome, isFilteredQuery: hasElementFilter);
                 return new PollEvaluation(
                     true,
-                    null,
-                    true,
+                    persistedId,
+                    ShouldPersistFinalSnapshot: persistedId is null,
                     $"在 {el.Fingerprint.ControlType}('{el.Fingerprint.AutomationId}') 中命中文本 '{needle}'。");
             }
         }
@@ -323,6 +325,7 @@ public sealed class Waiter
             maxDepth: TreeReader.DefaultMaxDepth,
             persistSnapshot: false,
             sharedResources: sharedResources,
+            updateEventCacheWhenUnpersisted: string.IsNullOrWhiteSpace(elementQuery),
             ct: ct,
             bypassEventCache: bypassEventCache);
 
@@ -341,10 +344,11 @@ public sealed class Waiter
                 if (actual is not null &&
                     string.Equals(actual, expectedValue ?? string.Empty, StringComparison.OrdinalIgnoreCase))
                 {
+                    string? persistedId = TryPersistOutcomeDirectly(target, outcome, isFilteredQuery: !string.IsNullOrWhiteSpace(elementQuery));
                     return new PollEvaluation(
                         true,
-                        null,
-                        true,
+                        persistedId,
+                        ShouldPersistFinalSnapshot: persistedId is null,
                         $"元素 {el.Fingerprint.ControlType} 属性 {propertyName} 已满足期望条件 (len={actual.Length})。");
                 }
             }
@@ -500,6 +504,30 @@ public sealed class Waiter
         }
 
         return null;
+    }
+
+    private string? TryPersistOutcomeDirectly(
+        WindowIdentity target,
+        TreeReadOutcome outcome,
+        bool isFilteredQuery)
+    {
+        if (isFilteredQuery ||
+            outcome.Summary.Truncated ||
+            outcome.Summary.Elements.Count == 0 ||
+            outcome.Summary.Elements.Count > TreeReader.DefaultMaxNodes ||
+            outcome.Summary.Elements.Count != outcome.CapturedRecords.Count)
+        {
+            return null;
+        }
+
+        var pairs = new List<(ObservedElement Observed, SnapshotNodeRecord Record)>(outcome.Summary.Elements.Count);
+        for (int i = 0; i < outcome.Summary.Elements.Count; i++)
+        {
+            pairs.Add((outcome.Summary.Elements[i], outcome.CapturedRecords[i]));
+        }
+
+        StoredSnapshot saved = _snapshotStore.SaveSnapshot(target, pairs, DateTimeOffset.UtcNow);
+        return saved.SnapshotId;
     }
 
     private async Task<string?> CaptureSnapshotIdBestEffortAsync(
