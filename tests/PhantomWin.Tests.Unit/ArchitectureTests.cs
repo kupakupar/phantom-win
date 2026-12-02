@@ -22,7 +22,6 @@ public sealed class ArchitectureTests
     /// </summary>
     private static readonly Dictionary<string, int> LegacyFileLineWaivers = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["PhantomWin.Worker/DirectInputFallback.cs"] = 1820,
         ["PhantomWin.Adapters.Chromium/Launch/Win32ProcessBackend.cs"] = 1670,
         ["PhantomWin.Uia/UiaEngine.cs"] = 1610
     };

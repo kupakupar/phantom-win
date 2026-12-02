@@ -439,10 +439,10 @@ public sealed class V4CuaEvolutionTests
         Assert.False(DirectInputFallback.IsFocusedControlPassword(IntPtr.Zero, () => false));
 
         // A-10：Chromium / Electron / Cef / WebView2 禁用剪贴板 paste 直接返回 false 走纯 Unicode
-        Assert.False(DirectInputFallback.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.Chromium));
-        Assert.False(DirectInputFallback.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.Electron));
-        Assert.False(DirectInputFallback.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.Cef));
-        Assert.False(DirectInputFallback.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.WebView2));
+        Assert.False(DirectClipboardGuard.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.Chromium));
+        Assert.False(DirectClipboardGuard.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.Electron));
+        Assert.False(DirectClipboardGuard.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.Cef));
+        Assert.False(DirectClipboardGuard.TryPasteUnicodeWithBackupRestore("hello", WindowFramework.WebView2));
     }
 
     [Fact]

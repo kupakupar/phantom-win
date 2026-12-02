@@ -98,7 +98,7 @@ public sealed class V3PermissiveAndDirectTests : IDisposable
     [InlineData("Alt+F4", 1, 0x73)]
     public void DirectInputFallback_TryParseKeyCombo_ParsesValidKeysAndCombos(string expr, int expectedMods, ushort expectedVk)
     {
-        Assert.True(DirectInputFallback.TryParseKeyCombo(expr, out List<ushort> mods, out ushort vk, out string? err), err);
+        Assert.True(DirectInputSynthesizer.TryParseKeyCombo(expr, out List<ushort> mods, out ushort vk, out string? err), err);
         Assert.Equal(expectedMods, mods.Count);
         Assert.Equal(expectedVk, vk);
     }
@@ -110,7 +110,7 @@ public sealed class V3PermissiveAndDirectTests : IDisposable
     [InlineData("BadMod+Enter")]
     public void DirectInputFallback_TryParseKeyCombo_RejectsInvalidKeys(string expr)
     {
-        Assert.False(DirectInputFallback.TryParseKeyCombo(expr, out _, out _, out string? err));
+        Assert.False(DirectInputSynthesizer.TryParseKeyCombo(expr, out _, out _, out string? err));
         Assert.False(string.IsNullOrWhiteSpace(err));
     }
 }
