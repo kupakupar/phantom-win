@@ -248,7 +248,7 @@ public sealed class ManagedChromiumLauncherTests
             listener.Start();
             int boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-            Assert.True(Win32ChromiumProcessBackend.VerifyLoopbackTcpListenerOwnedByProcessTree(
+            Assert.True(LoopbackTcpOwnershipVerifier.VerifyLoopbackTcpListenerOwnedByProcessTree(
                 boundPort,
                 Environment.ProcessId,
                 out int? ownerPid));
@@ -261,7 +261,7 @@ public sealed class ManagedChromiumLauncherTests
                 using TcpClient acceptedDual = listener.AcceptTcpClient();
                 var clientLocalEp = (IPEndPoint)dualModeClient.Client.LocalEndPoint!;
                 var serverEp = (IPEndPoint)dualModeClient.Client.RemoteEndPoint!;
-                Assert.True(Win32ChromiumProcessBackend.VerifyConnectedLoopbackConnectionOwnedByProcessTree(
+                Assert.True(LoopbackTcpOwnershipVerifier.VerifyConnectedLoopbackConnectionOwnedByProcessTree(
                     clientLocalEp,
                     serverEp,
                     Environment.ProcessId,
@@ -274,19 +274,19 @@ public sealed class ManagedChromiumLauncherTests
                 using TcpClient accepted = listener.AcceptTcpClient();
                 var clientLocalEp = (IPEndPoint)probeClient.Client.LocalEndPoint!;
                 var serverEp = (IPEndPoint)probeClient.Client.RemoteEndPoint!;
-                Assert.True(Win32ChromiumProcessBackend.VerifyConnectedLoopbackConnectionOwnedByProcessTree(
+                Assert.True(LoopbackTcpOwnershipVerifier.VerifyConnectedLoopbackConnectionOwnedByProcessTree(
                     clientLocalEp,
                     serverEp,
                     Environment.ProcessId,
                     Environment.ProcessId));
-                Assert.False(Win32ChromiumProcessBackend.VerifyConnectedLoopbackConnectionOwnedByProcessTree(
+                Assert.False(LoopbackTcpOwnershipVerifier.VerifyConnectedLoopbackConnectionOwnedByProcessTree(
                     clientLocalEp,
                     serverEp,
                     rootPid: Environment.ProcessId + 99991,
                     expectedOwnerPid: Environment.ProcessId));
             }
 
-            Assert.False(Win32ChromiumProcessBackend.VerifyLoopbackTcpListenerOwnedByProcessTree(
+            Assert.False(LoopbackTcpOwnershipVerifier.VerifyLoopbackTcpListenerOwnedByProcessTree(
                 boundPort,
                 rootPid: Environment.ProcessId + 99991,
                 out _));
@@ -295,7 +295,7 @@ public sealed class ManagedChromiumLauncherTests
             using var anyListener = new TcpListener(IPAddress.Any, 0);
             anyListener.Start();
             int anyPort = ((IPEndPoint)anyListener.LocalEndpoint).Port;
-            Assert.False(Win32ChromiumProcessBackend.VerifyLoopbackTcpListenerOwnedByProcessTree(
+            Assert.False(LoopbackTcpOwnershipVerifier.VerifyLoopbackTcpListenerOwnedByProcessTree(
                 anyPort,
                 Environment.ProcessId,
                 out _,
@@ -310,7 +310,7 @@ public sealed class ManagedChromiumLauncherTests
                 v6Listener.Start();
                 int v6Port = ((IPEndPoint)v6Listener.LocalEndpoint).Port;
 
-                Assert.True(Win32ChromiumProcessBackend.VerifyLoopbackTcpListenerOwnedByProcessTree(
+                Assert.True(LoopbackTcpOwnershipVerifier.VerifyLoopbackTcpListenerOwnedByProcessTree(
                     v6Port,
                     Environment.ProcessId,
                     out IPAddress? v6Address,
@@ -320,7 +320,7 @@ public sealed class ManagedChromiumLauncherTests
                 Assert.Equal(Environment.ProcessId, v6OwnerPid);
                 Assert.False(v6Conflict);
 
-                Assert.False(Win32ChromiumProcessBackend.VerifyLoopbackTcpListenerOwnedByProcessTree(
+                Assert.False(LoopbackTcpOwnershipVerifier.VerifyLoopbackTcpListenerOwnedByProcessTree(
                     v6Port,
                     rootPid: Environment.ProcessId + 99991,
                     out _,
